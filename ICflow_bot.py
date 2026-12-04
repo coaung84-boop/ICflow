@@ -1,0 +1,114 @@
+import os
+import re
+import asyncio
+import subprocess
+from pathlib import Path
+import edge_tts
+from telegram import Update
+from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+WORK_DIR = Path("tmp_shorts")
+
+
+def build_short_script(topic: str) -> dict:
+    clean = topic.strip() or "စကားထာတစ်ပုဒ်"
+    narration = (
+        f"ဒီနေ့ {clean} အကြောင်း အတိုချုပ် ပြောပြပါမယ်။ "
+        "အဓိက အချက်ကို စက္ကန့်ပိုင်းအတွင်း ရှင်းရှင်းလင်းလင်း သိနိုင်အောင် ပြင်ဆင်ထားပါတယ်။ "
+        "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးသွားပေးပါနော်။"
+    )
+    return {
+        "title": f"{clean} | Short",
+        "narration": narration,
+        "caption": f"{clean} အကြောင်း ဗီဒီယိုတိုလေး။ #Shorts #Reels #TikTok",
+    }
+
+
+async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    spoken = re.sub(r"\s+", " ", text).strip()
+    await edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3))
+
+
+def make_placeholder_image(out_png: Path) -> None:
+    """Create a clean 1080x1920 background image via ffmpeg if no image is supplied."""
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi",
+        "-i", "color=c=#141E30:s=1080x1920:d=1",
+        "-frames:v", "1",
+        str(out_png),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path) -> None:
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y",
+        "-loop", "1", "-i", str(img_png),
+        "-i", str(audio_mp3),
+        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+        "-c:v", "libx264", "-tune", "stillimage",
+        "-c:a", "aac", "-b:a", "192k",
+        "-shortest",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text("Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - စကားထာတစ်ပုဒ်)။ Short ဗီဒီယို ဖန်တီးပြီး ပြန်ပို့ပေးပါမယ်။")
+
+
+async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+    topic = update.message.text.strip()
+    status_msg = await update.message.reply_text("⏳ Short ဗီဒီယို ဖန်တီးနေပါတယ်...")
+
+    job_id = f"short_{update.message.message_id}"
+    job_dir = WORK_DIR / job_id
+    mp3_path = job_dir / "voice.mp3"
+    img_path = job_dir / "bg.png"
+    mp4_path = job_dir / "out.mp4"
+
+    try:
+        script = build_short_script(topic)
+        await make_voice(script["narration"], mp3_path)
+        await asyncio.to_thread(make_placeholder_image, img_path)
+        await asyncio.to_thread(render_short_mp4, img_path, mp3_path, mp4_path)
+
+        with open(mp4_path, "rb") as vid:
+            await update.message.reply_video(
+                video=vid,
+                caption=f"{script['title']}\n\n{script['caption']}",
+            )
+        await status_msg.delete()
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
+    finally:
+        for p in (mp3_path, img_path, mp4_path):
+            if p.exists():
+                p.unlink(missing_ok=True)
+        if job_dir.exists():
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
