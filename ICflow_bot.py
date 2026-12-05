@@ -10,6 +10,7 @@ import edge_tts
 from telegram import Update
 from telegram.error import Conflict
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     MessageHandler,
@@ -20,6 +21,7 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
+RENDER_LOCK = asyncio.Lock()
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -60,7 +62,6 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural")
 
 
 def make_placeholder_image(out_png: Path) -> None:
-    """Create a clean 1080x1920 background image via ffmpeg."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
@@ -125,6 +126,7 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
         raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
 
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
@@ -145,42 +147,46 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     sub_path = job_dir / "sub.txt"
     mp4_path = job_dir / "out.mp4"
 
-    try:
-        script = build_short_script(topic)
-        await make_voice(script["narration"], mp3_path)
-        await asyncio.to_thread(make_placeholder_image, img_path)
-        await asyncio.to_thread(
-            render_short_mp4,
-            img_path,
-            mp3_path,
-            mp4_path,
-            script["narration"],
-        )
-
-        with open(mp4_path, "rb") as vid:
-            await update.message.reply_video(
-                video=vid,
-                caption=f"{script['title']}\n\n{script['caption']}",
+    async with RENDER_LOCK:
+        try:
+            script = build_short_script(topic)
+            await make_voice(script["narration"], mp3_path)
+            await asyncio.to_thread(make_placeholder_image, img_path)
+            await asyncio.to_thread(
+                render_short_mp4,
+                img_path,
+                mp3_path,
+                mp4_path,
+                script["narration"],
             )
-        await status_msg.delete()
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
-    finally:
-        for p in (mp3_path, img_path, sub_path, mp4_path):
-            if p.exists():
-                p.unlink(missing_ok=True)
-        if job_dir.exists():
-            try:
-                job_dir.rmdir()
-            except OSError:
-                pass
+
+            with open(mp4_path, "rb") as vid:
+                await update.message.reply_video(
+                    video=vid,
+                    caption=f"{script['title']}\n\n{script['caption']}",
+                )
+            await status_msg.delete()
+        except Exception as e:
+            await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
+        finally:
+            for p in (mp3_path, img_path, sub_path, mp4_path):
+                if p.exists():
+                    p.unlink(missing_ok=True)
+            if job_dir.exists():
+                try:
+                    job_dir.rmdir()
+                except OSError:
+                    pass
+
+
+async def post_init(application: Application) -> None:
+    await application.bot.delete_webhook(drop_pending_updates=True)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     err = context.error
     if isinstance(err, Conflict):
-        print("Polling conflict detected; backing off briefly.", flush=True)
-        await asyncio.sleep(3)
+        await asyncio.sleep(5)
         return
     print(f"Unhandled bot error: {type(err).__name__}: {err}", flush=True)
 
@@ -192,6 +198,7 @@ def main() -> None:
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
+        .post_init(post_init)
         .get_updates_read_timeout(25)
         .get_updates_connect_timeout(15)
         .build()
@@ -209,3 +216,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
