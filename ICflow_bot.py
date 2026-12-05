@@ -4,7 +4,6 @@ import json
 import asyncio
 import subprocess
 import threading
-from html import escape
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import request as urlrequest
@@ -15,10 +14,21 @@ from telegram import Update
 from telegram.error import Conflict
 from telegram.ext import (
     ApplicationBuilder,
+    CallbackQueryHandler,
     CommandHandler,
-    MessageHandler,
     ContextTypes,
+    MessageHandler,
     filters,
+)
+
+from github_ops import (
+    _deploy_watchdog_loop,
+    getfile_command,
+    handle_getfile_callback,
+    handle_patch_callback,
+    handle_patch_command,
+    handle_py_file_upload,
+    notify_render_deploy_if_pending,
 )
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -200,36 +210,6 @@ async def build_short_script(topic: str) -> dict:
     return build_fallback_script(clean)
 
 
-def _build_natural_ssml(text: str, voice: str = "my-MM-NilarNeural") -> str:
-    clean = sanitize_burmese_text(text)
-    sentences = [s.strip() for s in re.split(r"(?<=[။!?])\s*", clean) if s.strip()]
-    if not sentences:
-        sentences = [clean]
-
-    parts: list[str] = []
-    for idx, sent in enumerate(sentences):
-        # Add brief natural breath pause after commas inside a sentence
-        seg = escape(sent).replace("၊", '၊<break time="220ms"/>')
-        if idx == 0:
-            # Slightly lively hook
-            parts.append(f'<prosody rate="+4%" pitch="+3Hz">{seg}</prosody>')
-        elif idx == len(sentences) - 1:
-            # Warm, slightly slower closing
-            parts.append(f'<prosody rate="-3%" pitch="+1Hz">{seg}</prosody>')
-        else:
-            parts.append(f'<prosody rate="+1%" pitch="+2Hz">{seg}</prosody>')
-
-        if idx < len(sentences) - 1:
-            parts.append('<break time="380ms"/>')
-
-    inner = "".join(parts)
-    return (
-        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="my-MM">'
-        f'<voice name="{voice}">{inner}</voice>'
-        "</speak>"
-    )
-
-
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = sanitize_burmese_text(text)
@@ -244,6 +224,7 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural")
         ).save(str(out_mp3)),
         timeout=45,
     )
+
 
 def make_placeholder_image(out_png: Path) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -436,6 +417,12 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
 
 
+async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    handled = await handle_py_file_upload(update, context)
+    if not handled and update.message:
+        await update.message.reply_text("လောလောဆယ် topic စာသား သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+
+
 async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
@@ -487,6 +474,13 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 pass
 
 
+async def _post_init(application) -> None:
+    await notify_render_deploy_if_pending(application)
+    application.bot_data["deploy_watchdog_task"] = asyncio.create_task(
+        _deploy_watchdog_loop(application)
+    )
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     err = context.error
     if isinstance(err, Conflict):
@@ -501,11 +495,17 @@ def main() -> None:
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
+        .post_init(_post_init)
         .get_updates_read_timeout(25)
         .get_updates_connect_timeout(15)
         .build()
     )
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("patch", handle_patch_command))
+    app.add_handler(CommandHandler("getfile", getfile_command))
+    app.add_handler(CallbackQueryHandler(handle_patch_callback, pattern=r"^patch(ok|no):"))
+    app.add_handler(CallbackQueryHandler(handle_getfile_callback, pattern=r"^getfile:"))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
     app.add_error_handler(error_handler)
     app.run_polling(drop_pending_updates=True)
