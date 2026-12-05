@@ -20,9 +20,14 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1/chat/completions").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "google/gemma-4-26b-a4b-it:free").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "openrouter/free").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
@@ -47,11 +52,24 @@ def _start_health_server() -> None:
 
 def build_fallback_script(topic: str) -> dict:
     clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
-    narration = (
-        f"ဒီနေ့ {clean} အကြောင်း အတိုချုပ် ပြောပြပါမယ်။ "
-        "အဓိက အချက်ကို အချိန်တိုအတွင်း ရှင်းရှင်းလင်းလင်း သိနိုင်အောင် ပြင်ဆင်ထားပါတယ်။ "
-        "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးခဲ့ပေးပါနော်။"
-    )
+    if "စကားထာ" in clean:
+        narration = (
+            f"ဒီနေ့ {clean} တစ်ပုဒ်ကို အတူတူ စဉ်းစားကြည့်ရအောင်။ "
+            "ပေးထားတဲ့ သဲလွန်စလေးကို သေချာ နားထောင်ပြီး အဖြေကို ခန့်မှန်းကြည့်ပါ။ "
+            "အဖြေမှန်ကို Comment မှာ ရေးခဲ့ပေးပါနော်။"
+        )
+    elif any(k in clean for k in ["ဗဟုသုတ", "သိကောင်းစရာ", "နည်းပညာ", "ကျန်းမာရေး", "အကြံပြု"]):
+        narration = (
+            f"ဒီနေ့ {clean} နဲ့ ပတ်သက်ပြီး သိထားသင့်တဲ့ အချက်ကို မျှဝေပေးပါမယ်။ "
+            "နေ့စဉ်ဘဝမှာ လက်တွေ့ အသုံးဝင်မယ့် အချက်လေးကို ရွေးထုတ်ထားပါတယ်။ "
+            "သင်လည်း အသုံးဝင်တယ် ထင်ရင် Comment မှာ ဆွေးနွေးသွားပါနော်။"
+        )
+    else:
+        narration = (
+            f"ဒီနေ့ {clean} အကြောင်းကို စိတ်ဝင်စားဖွယ် မျှဝေပေးပါမယ်။ "
+            "အဓိက အချက်ကို လွယ်လွယ်ကူကူ သဘောပေါက်နိုင်အောင် ပြောပြပေးသွားပါမယ်။ "
+            "သင့်အမြင်လေးကိုလည်း Comment မှာ ရေးခဲ့ပေးပါနော်။"
+        )
     return {
         "title": f"{clean} | Short",
         "narration": narration,
@@ -59,7 +77,13 @@ def build_fallback_script(topic: str) -> dict:
     }
 
 
-def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
+def _post_chat_completion(
+    base_url: str,
+    api_key: str,
+    model_name: str,
+    topic: str,
+    extra_headers: dict[str, str] | None = None,
+) -> dict | None:
     prompt = (
         "You are a Burmese short-video scriptwriter. "
         "Think carefully about the topic and write a concise, natural, clear Burmese narration "
@@ -76,15 +100,18 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
         ],
         "temperature": 0.6,
     }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "ICflowBot/1.0",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
     req = urlrequest.Request(
-        LLM_BASE_URL,
+        base_url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {LLM_API_KEY}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://icflow.onrender.com",
-            "X-Title": "ICflow",
-        },
+        headers=headers,
         method="POST",
     )
     with urlrequest.urlopen(req, timeout=25) as resp:
@@ -104,29 +131,58 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
 
 
 def _call_external_llm_sync(topic: str) -> dict | None:
-    if not LLM_API_KEY:
-        return None
-    candidates: list[str] = []
-    for m in [LLM_MODEL, "google/gemma-4-26b-a4b-it:free", "google/gemma-4-31b-it:free"]:
-        if m and m not in candidates:
-            candidates.append(m)
+    # 1. Groq first (best reasoning + multilingual models)
+    if GROQ_API_KEY:
+        groq_candidates: list[str] = []
+        for m in [GROQ_MODEL, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]:
+            if m and m not in groq_candidates:
+                groq_candidates.append(m)
 
-    for model_name in candidates:
-        try:
-            result = _request_openrouter_model(topic, model_name)
-            if result:
-                print(f"[LLM SUCCESS] model={model_name}", flush=True)
-                return result
-        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError) as e:
-            print(f"[LLM TRY FAILED] model={model_name} err={type(e).__name__}: {e}", flush=True)
-        except Exception as e:
-            print(f"[LLM TRY FAILED] model={model_name} err={type(e).__name__}: {e}", flush=True)
+        for model_name in groq_candidates:
+            try:
+                result = _post_chat_completion(GROQ_BASE_URL, GROQ_API_KEY, model_name, topic)
+                if result:
+                    print(f"[LLM SUCCESS] provider=groq model={model_name}", flush=True)
+                    return result
+            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError) as e:
+                print(f"[LLM TRY FAILED] provider=groq model={model_name} err={type(e).__name__}: {e}", flush=True)
+            except Exception as e:
+                print(f"[LLM TRY FAILED] provider=groq model={model_name} err={type(e).__name__}: {e}", flush=True)
+
+    # 2. OpenRouter free next
+    if LLM_API_KEY:
+        or_candidates: list[str] = []
+        for m in [LLM_MODEL, "openrouter/free"]:
+            if m and m not in or_candidates:
+                or_candidates.append(m)
+
+        or_headers = {
+            "HTTP-Referer": "https://icflow.onrender.com",
+            "X-Title": "ICflow",
+        }
+        for model_name in or_candidates:
+            try:
+                result = _post_chat_completion(
+                    LLM_BASE_URL,
+                    LLM_API_KEY,
+                    model_name,
+                    topic,
+                    extra_headers=or_headers,
+                )
+                if result:
+                    print(f"[LLM SUCCESS] provider=openrouter model={model_name}", flush=True)
+                    return result
+            except (HTTPError, URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, ValueError) as e:
+                print(f"[LLM TRY FAILED] provider=openrouter model={model_name} err={type(e).__name__}: {e}", flush=True)
+            except Exception as e:
+                print(f"[LLM TRY FAILED] provider=openrouter model={model_name} err={type(e).__name__}: {e}", flush=True)
+
     return None
 
 
 async def build_short_script(topic: str) -> dict:
     clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
-    if LLM_API_KEY:
+    if GROQ_API_KEY or LLM_API_KEY:
         try:
             ai_script = await asyncio.to_thread(_call_external_llm_sync, clean)
             if ai_script:
