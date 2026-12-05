@@ -2,6 +2,8 @@ import os
 import re
 import asyncio
 import subprocess
+import threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 import edge_tts
 from telegram import Update
@@ -9,6 +11,23 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 WORK_DIR = Path("tmp_shorts")
+
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def _start_health_server() -> None:
+    port = int(os.environ.get("PORT", "10000"))
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 def build_short_script(topic: str) -> dict:
@@ -32,7 +51,7 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural")
 
 
 def make_placeholder_image(out_png: Path) -> None:
-    """Create a clean 1080x1920 background image via ffmpeg if no image is supplied."""
+    """Create a clean 1080x1920 background image via ffmpeg."""
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
@@ -59,12 +78,14 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
-        await update.message.reply_text("Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - စကားထာတစ်ပုဒ်)။ Short ဗီဒီယို ဖန်တီးပြီး ပြန်ပို့ပေးပါမယ်။")
+        await update.message.reply_text(
+            "Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - စကားထာတစ်ပုဒ်)။ Short ဗီဒီယို ဖန်တီးပြီး ပြန်ပို့ပေးပါမယ်။"
+        )
 
 
-async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     topic = update.message.text.strip()
@@ -101,13 +122,14 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
 
 
-def main():
+def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
+    _start_health_server()
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
