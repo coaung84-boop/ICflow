@@ -100,10 +100,10 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     if subtitle_text and FONT_PATH.exists():
         sub_txt = wrap_subtitle_text(subtitle_text)
         sub_file.write_text(sub_txt, encoding="utf-8")
-        font_esc = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
-        txt_esc = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
+        font_str = str(FONT_PATH).replace("\\", "/")
+        sub_str = str(sub_file).replace("\\", "/")
         drawtext = (
-            f"drawtext=fontfile='{font_esc}':textfile='{txt_esc}':"
+            f"drawtext=fontfile={font_str}:textfile={sub_str}:"
             "fontcolor=white:fontsize=46:line_spacing=14:"
             "box=1:boxcolor=black@0.55:boxborderw=20:"
             "x=(w-text_w)/2:y=h*0.72-text_h/2"
@@ -120,8 +120,10 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         "-shortest",
         str(out_mp4),
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
+        raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
