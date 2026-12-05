@@ -8,7 +8,14 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 import edge_tts
 from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.error import Conflict
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 WORK_DIR = Path("tmp_shorts")
@@ -167,14 +174,35 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 pass
 
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    err = context.error
+    if isinstance(err, Conflict):
+        print("Polling conflict detected; backing off briefly.", flush=True)
+        await asyncio.sleep(3)
+        return
+    print(f"Unhandled bot error: {type(err).__name__}: {err}", flush=True)
+
+
 def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is missing.")
     _start_health_server()
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .get_updates_read_timeout(25)
+        .get_updates_connect_timeout(15)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
-    app.run_polling(drop_pending_updates=True)
+    app.add_error_handler(error_handler)
+    app.run_polling(
+        drop_pending_updates=True,
+        poll_interval=2.0,
+        timeout=20,
+        bootstrap_retries=5,
+    )
 
 
 if __name__ == "__main__":
