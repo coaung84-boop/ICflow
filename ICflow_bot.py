@@ -82,6 +82,36 @@ def wrap_subtitle_text(text: str, width: int = 22, max_lines: int = 4) -> str:
     return "\n".join(lines)
 
 
+def get_audio_duration(audio_mp3: Path) -> float:
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        str(audio_mp3),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if res.returncode == 0:
+        data = json.loads(res.stdout or "{}")
+        dur = float(data.get("format", {}).get("duration") or 0.0)
+        if dur > 0:
+            return dur
+    return 10.0
+
+
+def split_subtitle_chunks(text: str, chunks: int = 3) -> list[str]:
+    clean = re.sub(r"\s+", " ", text).strip()
+    parts = [p.strip() for p in re.split(r"(?<=[။\.\!\?])\s*", clean) if p.strip()]
+    if not parts:
+        return [clean]
+    if len(parts) <= chunks:
+        return parts
+    grouped: list[str] = []
+    step = max(1, (len(parts) + chunks - 1) // chunks)
+    for i in range(0, len(parts), step):
+        grouped.append(" ".join(parts[i:i + step]))
+    return grouped[:chunks]
+
+
 def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     vf_parts = [
@@ -89,22 +119,33 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         "pad=720:1280:(ow-iw)/2:(oh-ih)/2",
         "format=yuv420p",
     ]
-    sub_file = out_mp4.parent / "sub.txt"
     font_exists = FONT_PATH.exists()
     print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
 
+    created_files: list[Path] = []
     if subtitle_text and font_exists:
-        sub_txt = wrap_subtitle_text(subtitle_text, width=22, max_lines=4)
-        sub_file.write_text(sub_txt, encoding="utf-8")
+        chunks = split_subtitle_chunks(subtitle_text, chunks=3)
+        duration = get_audio_duration(audio_mp3)
+        slot = duration / len(chunks)
         font_str = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
-        sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
-        drawtext = (
-            f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
-            "fontcolor=white:fontsize=34:line_spacing=10:"
-            "box=1:boxcolor=black@0.65:boxborderw=16:"
-            "x=(w-text_w)/2:y=h*0.72-text_h/2"
-        )
-        vf_parts.append(drawtext)
+
+        for idx, chunk in enumerate(chunks):
+            sub_file = out_mp4.parent / f"sub_{idx}.txt"
+            sub_file.write_text(chunk, encoding="utf-8")
+            created_files.append(sub_file)
+
+            start_t = round(idx * slot, 2)
+            end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
+            sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
+
+            drawtext = (
+                f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
+                "fontcolor=white:fontsize=32:line_spacing=10:"
+                "box=1:boxcolor=black@0.65:boxborderw=14:"
+                "x=(w-text_w)/2:y=h*0.72-text_h/2:"
+                f"enable='between(t,{start_t},{end_t})'"
+            )
+            vf_parts.append(drawtext)
 
     cmd = [
         "ffmpeg", "-y",
@@ -118,10 +159,14 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         "-shortest",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    if res.returncode != 0:
-        print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
-        raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        if res.returncode != 0:
+            print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
+            raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
+    finally:
+        for f in created_files:
+            f.unlink(missing_ok=True)
         
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
