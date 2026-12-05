@@ -20,7 +20,6 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
-RENDER_LOCK = asyncio.Lock()
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -57,7 +56,10 @@ def build_short_script(topic: str) -> dict:
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = re.sub(r"\s+", " ", text).strip()
-    await edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3))
+    await asyncio.wait_for(
+        edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3)),
+        timeout=45,
+    )
 
 
 def make_placeholder_image(out_png: Path) -> None:
@@ -120,7 +122,7 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         "-shortest",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
     if res.returncode != 0:
         print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
         raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
@@ -137,6 +139,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.message or not update.message.text:
         return
     topic = update.message.text.strip()
+    print(f"[JOB START] topic={topic!r}", flush=True)
     status_msg = await update.message.reply_text("⏳ Short ဗီဒီယို ဖန်တီးနေပါတယ်...")
 
     job_id = f"short_{update.message.message_id}"
@@ -146,36 +149,42 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     sub_path = job_dir / "sub.txt"
     mp4_path = job_dir / "out.mp4"
 
-    async with RENDER_LOCK:
-        try:
-            script = build_short_script(topic)
-            await make_voice(script["narration"], mp3_path)
-            await asyncio.to_thread(make_placeholder_image, img_path)
-            await asyncio.to_thread(
-                render_short_mp4,
-                img_path,
-                mp3_path,
-                mp4_path,
-                script["narration"],
+    try:
+        script = build_short_script(topic)
+        print("[STEP 1] Generating voice...", flush=True)
+        await make_voice(script["narration"], mp3_path)
+        print("[STEP 2] Generating image & rendering mp4...", flush=True)
+        await asyncio.to_thread(make_placeholder_image, img_path)
+        await asyncio.to_thread(
+            render_short_mp4,
+            img_path,
+            mp3_path,
+            mp4_path,
+            script["narration"],
+        )
+        print("[STEP 3] Sending video...", flush=True)
+        with open(mp4_path, "rb") as vid:
+            await update.message.reply_video(
+                video=vid,
+                caption=f"{script['title']}\n\n{script['caption']}",
             )
-
-            with open(mp4_path, "rb") as vid:
-                await update.message.reply_video(
-                    video=vid,
-                    caption=f"{script['title']}\n\n{script['caption']}",
-                )
-            await status_msg.delete()
-        except Exception as e:
+        await status_msg.delete()
+        print("[JOB DONE]", flush=True)
+    except Exception as e:
+        print(f"[JOB ERROR] {type(e).__name__}: {e}", flush=True)
+        try:
             await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
-        finally:
-            for p in (mp3_path, img_path, sub_path, mp4_path):
-                if p.exists():
-                    p.unlink(missing_ok=True)
-            if job_dir.exists():
-                try:
-                    job_dir.rmdir()
-                except OSError:
-                    pass
+        except Exception:
+            pass
+    finally:
+        for p in (mp3_path, img_path, sub_path, mp4_path):
+            if p.exists():
+                p.unlink(missing_ok=True)
+        if job_dir.exists():
+            try:
+                job_dir.rmdir()
+            except OSError:
+                pass
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
