@@ -21,11 +21,8 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-LLM_BASE_URL = os.getenv(
-    "LLM_BASE_URL",
-    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-).strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "google/gemma-4-26b-a4b-it").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
@@ -62,11 +59,12 @@ def build_fallback_script(topic: str) -> dict:
     }
 
 
-def _request_llm_model(topic: str, model_name: str) -> dict | None:
+def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
     prompt = (
         "You are a Burmese short-video scriptwriter. "
-        "Given a topic, write a concise, natural, grammatically accurate Burmese narration "
-        "(3 short sentences, around 22-35 Burmese words total, suitable for a 10-15s vertical Short). "
+        "Think carefully about the topic and write a concise, natural, clear Burmese narration "
+        "in 3 short sentences (about 22-35 Burmese words total, suitable for a 10-15s vertical Short). "
+        "Use clear everyday Burmese with proper spelling and punctuation (။). "
         "Return ONLY valid JSON with keys: title, narration, caption.\n"
         f"Topic: {topic}"
     )
@@ -84,10 +82,12 @@ def _request_llm_model(topic: str, model_name: str) -> dict | None:
         headers={
             "Authorization": f"Bearer {LLM_API_KEY}",
             "Content-Type": "application/json",
+            "HTTP-Referer": "https://icflow.onrender.com",
+            "X-Title": "ICflow",
         },
         method="POST",
     )
-    with urlrequest.urlopen(req, timeout=20) as resp:
+    with urlrequest.urlopen(req, timeout=25) as resp:
         raw = resp.read().decode("utf-8")
     parsed = json.loads(raw)
     content = parsed["choices"][0]["message"]["content"].strip()
@@ -107,13 +107,13 @@ def _call_external_llm_sync(topic: str) -> dict | None:
     if not LLM_API_KEY:
         return None
     candidates: list[str] = []
-    for m in [LLM_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]:
+    for m in [LLM_MODEL, "google/gemma-4-26b-a4b-it", "google/gemma-4-31b-it"]:
         if m and m not in candidates:
             candidates.append(m)
 
     for model_name in candidates:
         try:
-            result = _request_llm_model(topic, model_name)
+            result = _request_openrouter_model(topic, model_name)
             if result:
                 print(f"[LLM SUCCESS] model={model_name}", flush=True)
                 return result
