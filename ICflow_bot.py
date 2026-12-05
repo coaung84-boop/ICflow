@@ -2,6 +2,7 @@ import os
 import re
 import json
 import asyncio
+import textwrap
 import subprocess
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -90,17 +91,24 @@ def get_audio_duration(audio_mp3: Path) -> float:
     return 10.0
 
 
+def format_chunk_lines(chunk: str, line_width: int = 18) -> str:
+    clean = re.sub(r"\s+", " ", chunk).strip()
+    lines = textwrap.wrap(clean, width=line_width, break_long_words=True, break_on_hyphens=False)
+    return "\n".join(lines[:3]) if lines else clean
+
+
 def split_subtitle_chunks(text: str, chunks: int = 3) -> list[str]:
     clean = re.sub(r"\s+", " ", text).strip()
     parts = [p.strip() for p in re.split(r"(?<=[။\.\!\?])\s*", clean) if p.strip()]
     if not parts:
-        return [clean]
+        return [format_chunk_lines(clean)]
     if len(parts) <= chunks:
-        return parts
+        return [format_chunk_lines(p) for p in parts]
     grouped: list[str] = []
     step = max(1, (len(parts) + chunks - 1) // chunks)
     for i in range(0, len(parts), step):
-        grouped.append(" ".join(parts[i:i + step]))
+        merged = " ".join(parts[i:i + step])
+        grouped.append(format_chunk_lines(merged))
     return grouped[:chunks]
 
 
@@ -132,9 +140,9 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
 
             drawtext = (
                 f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
-                "fontcolor=white:fontsize=32:line_spacing=10:"
-                "box=1:boxcolor=black@0.65:boxborderw=14:"
-                "x=(w-text_w)/2:y=h*0.72-text_h/2:"
+                "fontcolor=white:fontsize=28:line_spacing=10:"
+                "box=1:boxcolor=black@0.7:boxborderw=12:"
+                "x=max(40\\,(w-text_w)/2):y=h*0.72-text_h/2:"
                 f"enable='between(t,{start_t},{end_t})'"
             )
             vf_parts.append(drawtext)
