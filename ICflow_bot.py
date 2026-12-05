@@ -47,18 +47,11 @@ def _start_health_server() -> None:
 
 def build_fallback_script(topic: str) -> dict:
     clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
-    if "စကားထာ" in clean:
-        narration = (
-            f"ဒီနေ့ {clean} ကို အတူတူ ဖြေကြည့်ရအောင်။ "
-            "သဲလွန်စကို သေချာ နားထောင်ပြီး အဖြေကို ခန့်မှန်းကြည့်ပါ။ "
-            "အဖြေမှန်ကို Comment မှာ ရေးခဲ့ပေးပါနော်။"
-        )
-    else:
-        narration = (
-            f"ဒီနေ့ {clean} အကြောင်း အဓိက အချက်ကို မျှဝေပေးပါမယ်။ "
-            "အချိန်တိုအတွင်း ရှင်းရှင်းလင်းလင်း သိနိုင်အောင် ပြင်ဆင်ထားပါတယ်။ "
-            "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးခဲ့ပေးပါနော်။"
-        )
+    narration = (
+        f"ဒီနေ့ {clean} အကြောင်း အတိုချုပ် ပြောပြပါမယ်။ "
+        "အဓိက အချက်ကို အချိန်တိုအတွင်း ရှင်းရှင်းလင်းလင်း သိနိုင်အောင် ပြင်ဆင်ထားပါတယ်။ "
+        "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးခဲ့ပေးပါနော်။"
+    )
     return {
         "title": f"{clean} | Short",
         "narration": narration,
@@ -70,8 +63,7 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
     prompt = (
         "You are a Burmese short-video scriptwriter. "
         "Given a topic, write a concise, natural, grammatically accurate Burmese narration "
-        "(3 short sentences, around 20-32 Burmese words total, suitable for a 10-15s vertical Short). "
-        "Avoid complex stacked consonant clusters when simpler natural Burmese words work. "
+        "(3 short sentences, around 22-35 Burmese words total, suitable for a 10-15s vertical Short). "
         "Return ONLY valid JSON with keys: title, narration, caption.\n"
         f"Topic: {topic}"
     )
@@ -81,7 +73,7 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
             {"role": "system", "content": "Output only clean JSON without markdown fences."},
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.5,
+        "temperature": 0.6,
     }
     req = urlrequest.Request(
         LLM_BASE_URL,
@@ -94,7 +86,7 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
         },
         method="POST",
     )
-    with urlrequest.urlopen(req, timeout=18) as resp:
+    with urlrequest.urlopen(req, timeout=20) as resp:
         raw = resp.read().decode("utf-8")
     parsed = json.loads(raw)
     content = parsed["choices"][0]["message"]["content"].strip()
@@ -114,7 +106,7 @@ def _call_external_llm_sync(topic: str) -> dict | None:
     if not LLM_API_KEY:
         return None
     candidates: list[str] = []
-    for m in [LLM_MODEL, "openrouter/free", "google/gemma-4-26b-a4b-it:free"]:
+    for m in [LLM_MODEL, "openrouter/free", "google/gemini-2.0-flash-001"]:
         if m and m not in candidates:
             candidates.append(m)
 
@@ -216,7 +208,7 @@ def split_subtitle_chunks(text: str, chunks: int = 3) -> list[str]:
     return grouped[:chunks]
 
 
-def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "", header_text: str = "") -> None:
+def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     vf_parts = [
         "scale=720:1280:force_original_aspect_ratio=decrease",
@@ -227,43 +219,29 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
 
     created_files: list[Path] = []
-    if font_exists:
+    if subtitle_text and font_exists:
+        chunks = split_subtitle_chunks(subtitle_text, chunks=3)
+        duration = get_audio_duration(audio_mp3)
+        slot = duration / len(chunks)
         font_str = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
 
-        if header_text:
-            hdr_file = out_mp4.parent / "header.txt"
-            hdr_file.write_text(wrap_by_words(header_text, max_chars_per_line=22, max_lines=2), encoding="utf-8")
-            created_files.append(hdr_file)
-            hdr_str = str(hdr_file.resolve()).replace("\\", "/").replace(":", "\\:")
-            vf_parts.append(
-                f"drawtext=fontfile='{font_str}':textfile='{hdr_str}':"
-                "fontcolor=#FFD166:fontsize=30:line_spacing=8:"
-                "box=1:boxcolor=black@0.5:boxborderw=10:"
-                "x=max(40\\,(w-text_w)/2):y=h*0.18-text_h/2"
+        for idx, chunk in enumerate(chunks):
+            sub_file = out_mp4.parent / f"sub_{idx}.txt"
+            sub_file.write_text(chunk, encoding="utf-8")
+            created_files.append(sub_file)
+
+            start_t = round(idx * slot, 2)
+            end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
+            sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
+
+            drawtext = (
+                f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
+                "fontcolor=white:fontsize=28:line_spacing=10:"
+                "box=1:boxcolor=black@0.7:boxborderw=12:"
+                "x=max(40\\,(w-text_w)/2):y=h*0.72-text_h/2:"
+                f"enable='between(t,{start_t},{end_t})'"
             )
-
-        if subtitle_text:
-            chunks = split_subtitle_chunks(subtitle_text, chunks=3)
-            duration = get_audio_duration(audio_mp3)
-            slot = duration / len(chunks)
-
-            for idx, chunk in enumerate(chunks):
-                sub_file = out_mp4.parent / f"sub_{idx}.txt"
-                sub_file.write_text(chunk, encoding="utf-8")
-                created_files.append(sub_file)
-
-                start_t = round(idx * slot, 2)
-                end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
-                sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
-
-                drawtext = (
-                    f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
-                    "fontcolor=white:fontsize=28:line_spacing=10:"
-                    "box=1:boxcolor=black@0.7:boxborderw=12:"
-                    "x=max(40\\,(w-text_w)/2):y=h*0.72-text_h/2:"
-                    f"enable='between(t,{start_t},{end_t})'"
-                )
-                vf_parts.append(drawtext)
+            vf_parts.append(drawtext)
 
     cmd = [
         "ffmpeg", "-y",
@@ -319,7 +297,6 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             mp3_path,
             mp4_path,
             script["narration"],
-            script["title"],
         )
         print("[STEP 3] Sending video...", flush=True)
         with open(mp4_path, "rb") as vid:
