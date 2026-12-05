@@ -233,22 +233,17 @@ def _build_natural_ssml(text: str, voice: str = "my-MM-NilarNeural") -> str:
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = sanitize_burmese_text(text)
-    ssml = _build_natural_ssml(spoken, voice=voice)
-    try:
-        await asyncio.wait_for(
-            edge_tts.Communicate(text=ssml, voice=voice).save(str(out_mp3)),
-            timeout=45,
-        )
-        if out_mp3.exists() and out_mp3.stat().st_size > 0:
-            return
-    except Exception as e:
-        print(f"[TTS SSML FALLBACK] {type(e).__name__}: {e}", flush=True)
-
+    if not spoken:
+        return
     await asyncio.wait_for(
-        edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3)),
+        edge_tts.Communicate(
+            text=spoken,
+            voice=voice,
+            rate="+3%",
+            pitch="+2Hz",
+        ).save(str(out_mp3)),
         timeout=45,
     )
-
 
 def make_placeholder_image(out_png: Path) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
