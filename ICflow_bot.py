@@ -1,8 +1,8 @@
 import os
 import re
+import json
 import asyncio
 import subprocess
-import textwrap
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -72,14 +72,6 @@ def make_placeholder_image(out_png: Path) -> None:
         str(out_png),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-def wrap_subtitle_text(text: str, width: int = 22, max_lines: int = 4) -> str:
-    clean = re.sub(r"\s+", " ", text).strip()
-    lines = textwrap.wrap(clean, width=width)
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-        lines[-1] = lines[-1].rstrip(" .") + "..."
-    return "\n".join(lines)
 
 
 def get_audio_duration(audio_mp3: Path) -> float:
@@ -167,7 +159,8 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     finally:
         for f in created_files:
             f.unlink(missing_ok=True)
-        
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
@@ -186,7 +179,6 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     job_dir = WORK_DIR / job_id
     mp3_path = job_dir / "voice.mp3"
     img_path = job_dir / "bg.png"
-    sub_path = job_dir / "sub.txt"
     mp4_path = job_dir / "out.mp4"
 
     try:
@@ -217,7 +209,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         except Exception:
             pass
     finally:
-        for p in (mp3_path, img_path, sub_path, mp4_path):
+        for p in (mp3_path, img_path, mp4_path):
             if p.exists():
                 p.unlink(missing_ok=True)
         if job_dir.exists():
