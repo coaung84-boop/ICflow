@@ -343,13 +343,15 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     if subtitle_text and font_exists:
         chunks = split_subtitle_chunks(subtitle_text, chunks=3)
         duration = get_audio_duration(audio_mp3)
-        slot = duration / len(chunks)
+        weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in chunks]
+        total_weight = float(sum(weights))
 
         filter_lines = [
             "[0:v]scale=720:1280:force_original_aspect_ratio=decrease,"
             "pad=720:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p[base]"
         ]
         prev_label = "[base]"
+        cursor_t = 0.0
 
         for idx, chunk in enumerate(chunks):
             card_path = out_mp4.parent / f"sub_card_{idx}.png"
@@ -359,8 +361,10 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
             inputs.extend(["-loop", "1", "-r", "10", "-i", str(card_path)])
             in_idx = idx + 2
 
-            start_t = round(idx * slot, 2)
-            end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
+            chunk_dur = duration * (weights[idx] / total_weight)
+            start_t = round(cursor_t, 2)
+            cursor_t += chunk_dur
+            end_t = round(duration if idx == len(chunks) - 1 else cursor_t, 2)
             next_label = f"[v{idx}]"
 
             filter_lines.append(
@@ -513,3 +517,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
