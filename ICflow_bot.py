@@ -21,8 +21,11 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "openrouter/free").strip()
+LLM_BASE_URL = os.getenv(
+    "LLM_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+).strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
@@ -59,7 +62,7 @@ def build_fallback_script(topic: str) -> dict:
     }
 
 
-def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
+def _request_llm_model(topic: str, model_name: str) -> dict | None:
     prompt = (
         "You are a Burmese short-video scriptwriter. "
         "Given a topic, write a concise, natural, grammatically accurate Burmese narration "
@@ -81,8 +84,6 @@ def _request_openrouter_model(topic: str, model_name: str) -> dict | None:
         headers={
             "Authorization": f"Bearer {LLM_API_KEY}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://icflow.onrender.com",
-            "X-Title": "ICflow",
         },
         method="POST",
     )
@@ -106,13 +107,13 @@ def _call_external_llm_sync(topic: str) -> dict | None:
     if not LLM_API_KEY:
         return None
     candidates: list[str] = []
-    for m in [LLM_MODEL, "openrouter/free", "google/gemini-2.0-flash-001"]:
+    for m in [LLM_MODEL, "gemini-3.8-flash", "gemini-2.0-flash"]:
         if m and m not in candidates:
             candidates.append(m)
 
     for model_name in candidates:
         try:
-            result = _request_openrouter_model(topic, model_name)
+            result = _request_llm_model(topic, model_name)
             if result:
                 print(f"[LLM SUCCESS] model={model_name}", flush=True)
                 return result
