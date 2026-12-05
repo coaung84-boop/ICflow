@@ -67,16 +67,15 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path) -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "ffmpeg", "-y",
-        "-loop", "1", "-i", str(img_png),
+        "-loop", "1", "-r", "15", "-i", str(img_png),
         "-i", str(audio_mp3),
         "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
-        "-c:v", "libx264", "-tune", "stillimage",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-tune", "stillimage",
+        "-c:a", "aac", "-b:a", "128k",
         "-shortest",
         str(out_mp4),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
