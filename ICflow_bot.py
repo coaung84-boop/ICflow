@@ -25,7 +25,7 @@ LLM_BASE_URL = os.getenv(
     "LLM_BASE_URL",
     "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
 ).strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.8-flash").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
@@ -107,7 +107,7 @@ def _call_external_llm_sync(topic: str) -> dict | None:
     if not LLM_API_KEY:
         return None
     candidates: list[str] = []
-    for m in [LLM_MODEL, "gemini-3.8-flash", "gemini-2.0-flash"]:
+    for m in [LLM_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]:
         if m and m not in candidates:
             candidates.append(m)
 
