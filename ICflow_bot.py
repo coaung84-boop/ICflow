@@ -4,6 +4,7 @@ import json
 import asyncio
 import subprocess
 import threading
+from html import escape
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import request as urlrequest
@@ -54,6 +55,7 @@ def _start_health_server() -> None:
 def sanitize_burmese_text(text: str) -> str:
     t = re.sub(r"\s+", " ", text or "").strip()
     t = t.replace("“", "").replace("”", "").replace('"', "")
+    t = t.replace("ခင်ဗျာ", "နော်")
     t = re.sub(r"\s+([။၊,.!?])", r"\1", t)
     t = re.sub(r"([။!?])([^\s])", r"\1 \2", t)
     return t.strip()
@@ -61,22 +63,15 @@ def sanitize_burmese_text(text: str) -> str:
 
 def build_fallback_script(topic: str) -> dict:
     clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
-    if "စကားထာ" in clean:
-        narration = (
-            f"လူအများစု မေ့နေတတ်တဲ့ {clean} တစ်ပုဒ်ကို အခုပဲ စမ်းကြည့်ရအောင်။ "
-            "သဲလွန်စက ရိုးရှင်းပေမယ့် သေချာတွေးမှ အဖြေထွက်လာမယ့် ဇာတ်လမ်းလေးပါ။ "
-            "အဖြေကို ချက်ချင်း မှန်းမိရင် Comment မှာ ရေးခဲ့ပေးပါနော်။"
-        )
-    else:
-        narration = (
-            f"{clean} အကြောင်းကို လူတိုင်း မသိလိုက်တဲ့ ရှုထောင့်လေးကနေ ပြောပြပါမယ်။ "
-            "တစ်နေ့တာမှာ ကြုံတွေ့ရနိုင်တဲ့ အဖြစ်လေးကို တွေးစရာ ဖြစ်အောင် ဖွဲ့ထားပါတယ်။ "
-            "ဒီဇာတ်လမ်းလေးကို သင်ရော ဘယ်လို ခံစားရလဲ Comment မှာ ပြောခဲ့ပါနော်။"
-        )
+    narration = (
+        f"ဒီနေ့ {clean} ဆိုတဲ့အကြောင်းလေးကို ချစ်စရာကောင်းအောင် ပြောပြပေးမယ်နော်။ "
+        "တကယ်တော့ ဒီစကားလေးက ကိုယ့်နေ့စဉ်ဘဝမှာ ထင်ထားတာထက် ပိုပြီး အဓိပ္ပာယ်ရှိတယ်ရှင့်။ "
+        "သင်ရော ဘယ်လို ခံစားရလဲ၊ Comment မှာ ပြောပြပေးသွားပါဦးနော်။"
+    )
     return {
         "title": f"{clean} | Short",
         "narration": sanitize_burmese_text(narration),
-        "caption": f"{clean} — တွေးစရာ ဇာတ်လမ်းတိုလေး။ #Shorts #Story #Myanmar",
+        "caption": f"{clean} — ဗီဒီယိုတိုလေး။ #Shorts #Myanmar",
     }
 
 
@@ -88,17 +83,18 @@ def _post_chat_completion(
     extra_headers: dict[str, str] | None = None,
 ) -> dict | None:
     prompt = (
-        "ပေးထားတဲ့ Topic ရဲ့ အဓိပ္ပာယ်နဲ့ ခံစားချက်ကို တိတိကျကျ နားလည်ပြီး "
-        "TikTok / Reels / Shorts မှာ နားထောင်ရတာ သဘာဝကျပြီး စိတ်ဝင်စားဖွယ် ကောင်းတဲ့ "
-        "မြန်မာစကားပြောဟန် script တစ်ခု ရေးပေးပါ။\n"
+        "ပေးထားတဲ့ Topic ရဲ့ အဓိပ္ပာယ်ကို တိတိကျကျ နားလည်ပြီး "
+        "မိန်းခလေးတစ်ယောက်က TikTok / Reels / Shorts မှာ ရင်းရင်းနှီးနှီးနဲ့ ချစ်စရာကောင်းအောင် "
+        "စကားပြောနေသလို မြန်မာ script တစ်ခု ရေးပေးပါ။\n"
         "စည်းမျဉ်းများ:\n"
-        "1) Topic အပေါ် အဓိပ္ပာယ်မလွဲဘဲ တကယ်သက်ဆိုင်တဲ့ အကြောင်းအရာကိုသာ ရေးပါ (အတင်းဇာတ်လမ်းလုပ်ကြံပြီး မလွဲပါစေနှင့်)။\n"
-        "2) မြန်မာလူမျိုး နေ့စဉ်ပြောဆိုနေကျ သဘာဝကျတဲ့ စကားလုံးများကိုသာ သုံးပါ။ "
-        "စာအုပ်ဘာသာပြန်လို ခက်ခဲရှည်လျားတဲ့ စကားလုံးများ (ဥပမာ - ရွှေ့ပြောင်းလှုပ်ရှားမှု၊ အပြင်အဆင်မပြင်သေး) ကို မသုံးပါနှင့်။\n"
+        "1) Topic နဲ့ တိုက်ရိုက်သက်ဆိုင်ပြီး အဓိပ္ပာယ်မှန်ကန်တဲ့ စကားလုံးများကိုသာ သုံးပါ "
+        "(အဓိပ္ပာယ်မပြည့်စုံတဲ့ စကားစုများ၊ အတင်းလုပ်ကြံထားတဲ့ မသက်ဆိုင်တဲ့ ဇာတ်ကောင်များ မထည့်ပါနှင့်)။\n"
+        "2) မိန်းခလေး ပြောဟန်အတိုင်း 'နော်'၊ 'ရှင့်'၊ 'ပါတယ်' တို့ကို သဘာဝကျကျ သုံးပြီး "
+        "'ခင်ဗျာ' ကို လုံးဝ မသုံးပါနှင့်။\n"
         "3) စုစုပေါင်း ၃ ကြောင်းသာ ရေးပါ (တစ်ကြောင်းချင်းစီကို '။' ဖြင့် အဆုံးသတ်ပါ)။\n"
         "   - ပထမစာကြောင်း: စိတ်ဝင်စားစေမယ့် အစချက် (Hook)\n"
-        "   - ဒုတိယစာကြောင်း: အဓိပ္ပာယ်ရှိပြီး ထိမိတဲ့ အတွေး/အချက်\n"
-        "   - တတိယစာကြောင်း: Comment မှာ ပြန်ဖြေချင်စိတ်ဖြစ်စေမယ့် အဆုံးသတ်\n"
+        "   - ဒုတိယစာကြောင်း: Topic ရဲ့ အနှစ်သာရ ဒါမှမဟုတ် ထိမိတဲ့ အတွေးလေး\n"
+        "   - တတိယစာကြောင်း: Comment မှာ ပြန်ဖြေချင်စိတ်ဖြစ်စေမယ့် နွေးထွေးတဲ့ အဆုံးသတ်\n"
         "4) JSON format ဖြင့်သာ ပြန်ပါ (keys: title, narration, caption)။\n"
         f"Topic: {topic}"
     )
@@ -107,7 +103,7 @@ def _post_chat_completion(
         "messages": [
             {
                 "role": "system",
-                "content": "You write natural, accurate everyday Burmese short-video scripts. Output ONLY valid JSON.",
+                "content": "You write warm, natural female-voiced Burmese short-video scripts with accurate meaning. Output ONLY valid JSON.",
             },
             {"role": "user", "content": prompt},
         ],
@@ -190,6 +186,7 @@ def _call_external_llm_sync(topic: str) -> dict | None:
 
     return None
 
+
 async def build_short_script(topic: str) -> dict:
     clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
     if GROQ_API_KEY or LLM_API_KEY:
@@ -203,9 +200,50 @@ async def build_short_script(topic: str) -> dict:
     return build_fallback_script(clean)
 
 
+def _build_natural_ssml(text: str, voice: str = "my-MM-NilarNeural") -> str:
+    clean = sanitize_burmese_text(text)
+    sentences = [s.strip() for s in re.split(r"(?<=[။!?])\s*", clean) if s.strip()]
+    if not sentences:
+        sentences = [clean]
+
+    parts: list[str] = []
+    for idx, sent in enumerate(sentences):
+        # Add brief natural breath pause after commas inside a sentence
+        seg = escape(sent).replace("၊", '၊<break time="220ms"/>')
+        if idx == 0:
+            # Slightly lively hook
+            parts.append(f'<prosody rate="+4%" pitch="+3Hz">{seg}</prosody>')
+        elif idx == len(sentences) - 1:
+            # Warm, slightly slower closing
+            parts.append(f'<prosody rate="-3%" pitch="+1Hz">{seg}</prosody>')
+        else:
+            parts.append(f'<prosody rate="+1%" pitch="+2Hz">{seg}</prosody>')
+
+        if idx < len(sentences) - 1:
+            parts.append('<break time="380ms"/>')
+
+    inner = "".join(parts)
+    return (
+        '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="my-MM">'
+        f'<voice name="{voice}">{inner}</voice>'
+        "</speak>"
+    )
+
+
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = sanitize_burmese_text(text)
+    ssml = _build_natural_ssml(spoken, voice=voice)
+    try:
+        await asyncio.wait_for(
+            edge_tts.Communicate(text=ssml, voice=voice).save(str(out_mp3)),
+            timeout=45,
+        )
+        if out_mp3.exists() and out_mp3.stat().st_size > 0:
+            return
+    except Exception as e:
+        print(f"[TTS SSML FALLBACK] {type(e).__name__}: {e}", flush=True)
+
     await asyncio.wait_for(
         edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3)),
         timeout=45,
@@ -343,7 +381,7 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
             created_files.append(card_path)
 
             inputs.extend(["-loop", "1", "-r", "10", "-i", str(card_path)])
-            in_idx = idx + 2  # 0=bg, 1=audio, 2+=cards
+            in_idx = idx + 2
 
             start_t = round(idx * slot, 2)
             end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
