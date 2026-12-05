@@ -2,11 +2,11 @@ import os
 import re
 import json
 import asyncio
-import textwrap
 import subprocess
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+from urllib import request as urlrequest
 import edge_tts
 from telegram import Update
 from telegram.error import Conflict
@@ -19,6 +19,10 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "google/gemini-2.0-flash-001").strip()
+
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
 
@@ -40,18 +44,73 @@ def _start_health_server() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def build_short_script(topic: str) -> dict:
-    clean = topic.strip() or "စကားထာတစ်ပုဒ်"
+def build_fallback_script(topic: str) -> dict:
+    clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
     narration = (
         f"ဒီနေ့ {clean} အကြောင်း အတိုချုပ် ပြောပြပါမယ်။ "
         "အဓိက အချက်ကို စက္ကန့်ပိုင်းအတွင်း ရှင်းရှင်းလင်းလင်း သိနိုင်အောင် ပြင်ဆင်ထားပါတယ်။ "
-        "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးသွားပေးပါနော်။"
+        "သင်ရော ဘယ်လို ထင်လဲ၊ Comment မှာ ရေးခဲ့ပေးပါနော်။"
     )
     return {
         "title": f"{clean} | Short",
         "narration": narration,
         "caption": f"{clean} အကြောင်း ဗီဒီယိုတိုလေး။ #Shorts #Reels #TikTok",
     }
+
+
+def _call_external_llm_sync(topic: str) -> dict | None:
+    if not LLM_API_KEY:
+        return None
+    prompt = (
+        "You are a Burmese short-video scriptwriter. "
+        "Given a topic, write a concise, natural, grammatically accurate Burmese narration "
+        "(3 short sentences, around 25-40 Burmese words total, suitable for a 10-15s vertical Short). "
+        "Return ONLY valid JSON with keys: title, narration, caption.\n"
+        f"Topic: {topic}"
+    )
+    payload = {
+        "model": LLM_MODEL,
+        "messages": [
+            {"role": "system", "content": "Output only clean JSON without markdown fences."},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.6,
+    }
+    req = urlrequest.Request(
+        LLM_BASE_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {LLM_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urlrequest.urlopen(req, timeout=20) as resp:
+        raw = resp.read().decode("utf-8")
+    parsed = json.loads(raw)
+    content = parsed["choices"][0]["message"]["content"].strip()
+    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE).strip()
+    data = json.loads(content)
+    narration = re.sub(r"\s+", " ", str(data.get("narration", ""))).strip()
+    if not narration:
+        return None
+    return {
+        "title": str(data.get("title") or f"{topic} | Short").strip(),
+        "narration": narration,
+        "caption": str(data.get("caption") or f"{topic} အကြောင်း ဗီဒီယိုတိုလေး။ #Shorts").strip(),
+    }
+
+
+async def build_short_script(topic: str) -> dict:
+    clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
+    if LLM_API_KEY:
+        try:
+            ai_script = await asyncio.to_thread(_call_external_llm_sync, clean)
+            if ai_script:
+                return ai_script
+        except Exception as e:
+            print(f"[LLM FALLBACK] {type(e).__name__}: {e}", flush=True)
+    return build_fallback_script(clean)
 
 
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
@@ -91,24 +150,38 @@ def get_audio_duration(audio_mp3: Path) -> float:
     return 10.0
 
 
-def format_chunk_lines(chunk: str, line_width: int = 18) -> str:
-    clean = re.sub(r"\s+", " ", chunk).strip()
-    lines = textwrap.wrap(clean, width=line_width, break_long_words=True, break_on_hyphens=False)
-    return "\n".join(lines[:3]) if lines else clean
+def wrap_by_words(text: str, max_chars_per_line: int = 24, max_lines: int = 3) -> str:
+    words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
+    if not words:
+        return ""
+    lines: list[str] = []
+    current = ""
+    for w in words:
+        candidate = f"{current} {w}".strip() if current else w
+        if len(candidate) <= max_chars_per_line or not current:
+            current = candidate
+        else:
+            lines.append(current)
+            current = w
+            if len(lines) >= max_lines:
+                break
+    if current and len(lines) < max_lines:
+        lines.append(current)
+    return "\n".join(lines)
 
 
 def split_subtitle_chunks(text: str, chunks: int = 3) -> list[str]:
     clean = re.sub(r"\s+", " ", text).strip()
     parts = [p.strip() for p in re.split(r"(?<=[။\.\!\?])\s*", clean) if p.strip()]
     if not parts:
-        return [format_chunk_lines(clean)]
+        return [wrap_by_words(clean)]
     if len(parts) <= chunks:
-        return [format_chunk_lines(p) for p in parts]
+        return [wrap_by_words(p) for p in parts]
     grouped: list[str] = []
     step = max(1, (len(parts) + chunks - 1) // chunks)
     for i in range(0, len(parts), step):
         merged = " ".join(parts[i:i + step])
-        grouped.append(format_chunk_lines(merged))
+        grouped.append(wrap_by_words(merged))
     return grouped[:chunks]
 
 
@@ -190,7 +263,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     mp4_path = job_dir / "out.mp4"
 
     try:
-        script = build_short_script(topic)
+        script = await build_short_script(topic)
         print("[STEP 1] Generating voice...", flush=True)
         await make_voice(script["narration"], mp3_path)
         print("[STEP 2] Generating image & rendering mp4...", flush=True)
