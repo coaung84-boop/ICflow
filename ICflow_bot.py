@@ -88,17 +88,18 @@ def _post_chat_completion(
     extra_headers: dict[str, str] | None = None,
 ) -> dict | None:
     prompt = (
-        "You are a creative Burmese short-form storyteller for TikTok, Reels, and YouTube Shorts.\n"
-        "No matter what the topic is, turn it into an engaging, imaginative, relatable micro-story in natural Burmese.\n"
-        "Structure:\n"
-        "1) Sentence 1: A gripping curiosity hook about the topic.\n"
-        "2) Sentence 2: A vivid mini-story, relatable scene, or clever twist/insight.\n"
-        "3) Sentence 3: A punchy closing line that invites viewers to comment.\n"
-        "Rules:\n"
-        "- Write in natural, accurate, everyday Burmese (3 short sentences total, around 25-40 Burmese words).\n"
-        "- Check spelling carefully; avoid typos, weird word mashups, or awkward phrasing.\n"
-        "- End each of the 3 sentences with '။'.\n"
-        "- Return ONLY valid JSON with keys: title, narration, caption.\n"
+        "ပေးထားတဲ့ Topic ရဲ့ အဓိပ္ပာယ်နဲ့ ခံစားချက်ကို တိတိကျကျ နားလည်ပြီး "
+        "TikTok / Reels / Shorts မှာ နားထောင်ရတာ သဘာဝကျပြီး စိတ်ဝင်စားဖွယ် ကောင်းတဲ့ "
+        "မြန်မာစကားပြောဟန် script တစ်ခု ရေးပေးပါ။\n"
+        "စည်းမျဉ်းများ:\n"
+        "1) Topic အပေါ် အဓိပ္ပာယ်မလွဲဘဲ တကယ်သက်ဆိုင်တဲ့ အကြောင်းအရာကိုသာ ရေးပါ (အတင်းဇာတ်လမ်းလုပ်ကြံပြီး မလွဲပါစေနှင့်)။\n"
+        "2) မြန်မာလူမျိုး နေ့စဉ်ပြောဆိုနေကျ သဘာဝကျတဲ့ စကားလုံးများကိုသာ သုံးပါ။ "
+        "စာအုပ်ဘာသာပြန်လို ခက်ခဲရှည်လျားတဲ့ စကားလုံးများ (ဥပမာ - ရွှေ့ပြောင်းလှုပ်ရှားမှု၊ အပြင်အဆင်မပြင်သေး) ကို မသုံးပါနှင့်။\n"
+        "3) စုစုပေါင်း ၃ ကြောင်းသာ ရေးပါ (တစ်ကြောင်းချင်းစီကို '။' ဖြင့် အဆုံးသတ်ပါ)။\n"
+        "   - ပထမစာကြောင်း: စိတ်ဝင်စားစေမယ့် အစချက် (Hook)\n"
+        "   - ဒုတိယစာကြောင်း: အဓိပ္ပာယ်ရှိပြီး ထိမိတဲ့ အတွေး/အချက်\n"
+        "   - တတိယစာကြောင်း: Comment မှာ ပြန်ဖြေချင်စိတ်ဖြစ်စေမယ့် အဆုံးသတ်\n"
+        "4) JSON format ဖြင့်သာ ပြန်ပါ (keys: title, narration, caption)။\n"
         f"Topic: {topic}"
     )
     payload = {
@@ -106,11 +107,11 @@ def _post_chat_completion(
         "messages": [
             {
                 "role": "system",
-                "content": "You write engaging Burmese stories with accurate spelling. Output ONLY valid JSON.",
+                "content": "You write natural, accurate everyday Burmese short-video scripts. Output ONLY valid JSON.",
             },
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.75,
+        "temperature": 0.55,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -138,15 +139,14 @@ def _post_chat_completion(
     return {
         "title": sanitize_burmese_text(str(data.get("title") or f"{topic} | Short")),
         "narration": narration,
-        "caption": sanitize_burmese_text(str(data.get("caption") or f"{topic} — ဇာတ်လမ်းတိုလေး။ #Shorts")),
+        "caption": sanitize_burmese_text(str(data.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")),
     }
 
 
 def _call_external_llm_sync(topic: str) -> dict | None:
-    # 1. Groq first (reasoning + multilingual)
     if GROQ_API_KEY:
         groq_candidates: list[str] = []
-        for m in [GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+        for m in ["qwen/qwen3.8-27b", GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
             if m and m not in groq_candidates:
                 groq_candidates.append(m)
 
@@ -161,7 +161,6 @@ def _call_external_llm_sync(topic: str) -> dict | None:
             except Exception as e:
                 print(f"[LLM TRY FAILED] provider=groq model={model_name} err={type(e).__name__}: {e}", flush=True)
 
-    # 2. OpenRouter free next
     if LLM_API_KEY:
         or_candidates: list[str] = []
         for m in [LLM_MODEL, "openrouter/free"]:
@@ -190,7 +189,6 @@ def _call_external_llm_sync(topic: str) -> dict | None:
                 print(f"[LLM TRY FAILED] provider=openrouter model={model_name} err={type(e).__name__}: {e}", flush=True)
 
     return None
-
 
 async def build_short_script(topic: str) -> dict:
     clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
