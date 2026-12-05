@@ -67,12 +67,11 @@ def make_placeholder_image(out_png: Path) -> None:
     cmd = [
         "ffmpeg", "-y",
         "-f", "lavfi",
-        "-i", "color=c=#141E30:s=1080x1920:d=1",
+        "-i", "color=c=#141E30:s=720x1280:d=1",
         "-frames:v", "1",
         str(out_png),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
 
 def wrap_subtitle_text(text: str, width: int = 24, max_lines: int = 4) -> str:
     clean = re.sub(r"\s+", " ", text).strip()
@@ -93,32 +92,34 @@ def wrap_subtitle_text(text: str, width: int = 24, max_lines: int = 4) -> str:
 def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     vf_parts = [
-        "scale=1080:1920:force_original_aspect_ratio=decrease",
-        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2",
+        "scale=720:1280:force_original_aspect_ratio=decrease",
+        "pad=720:1280:(ow-iw)/2:(oh-ih)/2",
         "format=yuv420p",
     ]
     sub_file = out_mp4.parent / "sub.txt"
 
     if subtitle_text and FONT_PATH.exists():
-        sub_txt = wrap_subtitle_text(subtitle_text)
+        sub_txt = wrap_subtitle_text(subtitle_text, width=22, max_lines=4)
         sub_file.write_text(sub_txt, encoding="utf-8")
         font_str = str(FONT_PATH).replace("\\", "/")
         sub_str = str(sub_file).replace("\\", "/")
         drawtext = (
             f"drawtext=fontfile={font_str}:textfile={sub_str}:"
-            "fontcolor=white:fontsize=46:line_spacing=14:"
-            "box=1:boxcolor=black@0.55:boxborderw=20:"
+            "fontcolor=white:fontsize=34:line_spacing=10:"
+            "box=1:boxcolor=black@0.55:boxborderw=14:"
             "x=(w-text_w)/2:y=h*0.72-text_h/2"
         )
         vf_parts.append(drawtext)
 
     cmd = [
         "ffmpeg", "-y",
-        "-loop", "1", "-r", "15", "-i", str(img_png),
+        "-threads", "1",
+        "-loop", "1", "-r", "10", "-i", str(img_png),
         "-i", str(audio_mp3),
         "-vf", ",".join(vf_parts),
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-tune", "stillimage",
-        "-c:a", "aac", "-b:a", "128k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
+        "-threads", "1",
+        "-c:a", "aac", "-b:a", "96k",
         "-shortest",
         str(out_mp4),
     ]
@@ -126,7 +127,6 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     if res.returncode != 0:
         print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
         raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
-
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
