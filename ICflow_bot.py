@@ -22,7 +22,7 @@ from telegram.ext import (
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
-LLM_MODEL = os.getenv("LLM_MODEL", "google/gemma-4-26b-a4b-it").strip()
+LLM_MODEL = os.getenv("LLM_MODEL", "google/gemma-4-26b-a4b-it:free").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
@@ -107,7 +107,7 @@ def _call_external_llm_sync(topic: str) -> dict | None:
     if not LLM_API_KEY:
         return None
     candidates: list[str] = []
-    for m in [LLM_MODEL, "google/gemma-4-26b-a4b-it", "google/gemma-4-31b-it"]:
+    for m in [LLM_MODEL, "google/gemma-4-26b-a4b-it:free", "google/gemma-4-31b-it:free"]:
         if m and m not in candidates:
             candidates.append(m)
 
