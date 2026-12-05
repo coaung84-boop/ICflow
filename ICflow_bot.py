@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.error import URLError, HTTPError
+from PIL import Image, ImageDraw, ImageFont
 import edge_tts
 from telegram import Update
 from telegram.error import Conflict
@@ -50,30 +51,32 @@ def _start_health_server() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
+def sanitize_burmese_text(text: str) -> str:
+    t = re.sub(r"\s+", " ", text or "").strip()
+    t = t.replace("“", "").replace("”", "").replace('"', "")
+    t = re.sub(r"\s+([။၊,.!?])", r"\1", t)
+    t = re.sub(r"([။!?])([^\s])", r"\1 \2", t)
+    return t.strip()
+
+
 def build_fallback_script(topic: str) -> dict:
-    clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
+    clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
     if "စကားထာ" in clean:
         narration = (
-            f"ဒီနေ့ {clean} တစ်ပုဒ်ကို အတူတူ စဉ်းစားကြည့်ရအောင်။ "
-            "ပေးထားတဲ့ သဲလွန်စလေးကို သေချာ နားထောင်ပြီး အဖြေကို ခန့်မှန်းကြည့်ပါ။ "
-            "အဖြေမှန်ကို Comment မှာ ရေးခဲ့ပေးပါနော်။"
-        )
-    elif any(k in clean for k in ["ဗဟုသုတ", "သိကောင်းစရာ", "နည်းပညာ", "ကျန်းမာရေး", "အကြံပြု"]):
-        narration = (
-            f"ဒီနေ့ {clean} နဲ့ ပတ်သက်ပြီး သိထားသင့်တဲ့ အချက်ကို မျှဝေပေးပါမယ်။ "
-            "နေ့စဉ်ဘဝမှာ လက်တွေ့ အသုံးဝင်မယ့် အချက်လေးကို ရွေးထုတ်ထားပါတယ်။ "
-            "သင်လည်း အသုံးဝင်တယ် ထင်ရင် Comment မှာ ဆွေးနွေးသွားပါနော်။"
+            f"လူအများစု မေ့နေတတ်တဲ့ {clean} တစ်ပုဒ်ကို အခုပဲ စမ်းကြည့်ရအောင်။ "
+            "သဲလွန်စက ရိုးရှင်းပေမယ့် သေချာတွေးမှ အဖြေထွက်လာမယ့် ဇာတ်လမ်းလေးပါ။ "
+            "အဖြေကို ချက်ချင်း မှန်းမိရင် Comment မှာ ရေးခဲ့ပေးပါနော်။"
         )
     else:
         narration = (
-            f"ဒီနေ့ {clean} အကြောင်းကို စိတ်ဝင်စားဖွယ် မျှဝေပေးပါမယ်။ "
-            "အဓိက အချက်ကို လွယ်လွယ်ကူကူ သဘောပေါက်နိုင်အောင် ပြောပြပေးသွားပါမယ်။ "
-            "သင့်အမြင်လေးကိုလည်း Comment မှာ ရေးခဲ့ပေးပါနော်။"
+            f"{clean} အကြောင်းကို လူတိုင်း မသိလိုက်တဲ့ ရှုထောင့်လေးကနေ ပြောပြပါမယ်။ "
+            "တစ်နေ့တာမှာ ကြုံတွေ့ရနိုင်တဲ့ အဖြစ်လေးကို တွေးစရာ ဖြစ်အောင် ဖွဲ့ထားပါတယ်။ "
+            "ဒီဇာတ်လမ်းလေးကို သင်ရော ဘယ်လို ခံစားရလဲ Comment မှာ ပြောခဲ့ပါနော်။"
         )
     return {
         "title": f"{clean} | Short",
-        "narration": narration,
-        "caption": f"{clean} အကြောင်း ဗီဒီယိုတိုလေး။ #Shorts #Reels #TikTok",
+        "narration": sanitize_burmese_text(narration),
+        "caption": f"{clean} — တွေးစရာ ဇာတ်လမ်းတိုလေး။ #Shorts #Story #Myanmar",
     }
 
 
@@ -85,20 +88,29 @@ def _post_chat_completion(
     extra_headers: dict[str, str] | None = None,
 ) -> dict | None:
     prompt = (
-        "You are a Burmese short-video scriptwriter. "
-        "Think carefully about the topic and write a concise, natural, clear Burmese narration "
-        "in 3 short sentences (about 22-35 Burmese words total, suitable for a 10-15s vertical Short). "
-        "Use clear everyday Burmese with proper spelling and punctuation (။). "
-        "Return ONLY valid JSON with keys: title, narration, caption.\n"
+        "You are a creative Burmese short-form storyteller for TikTok, Reels, and YouTube Shorts.\n"
+        "No matter what the topic is, turn it into an engaging, imaginative, relatable micro-story in natural Burmese.\n"
+        "Structure:\n"
+        "1) Sentence 1: A gripping curiosity hook about the topic.\n"
+        "2) Sentence 2: A vivid mini-story, relatable scene, or clever twist/insight.\n"
+        "3) Sentence 3: A punchy closing line that invites viewers to comment.\n"
+        "Rules:\n"
+        "- Write in natural, accurate, everyday Burmese (3 short sentences total, around 25-40 Burmese words).\n"
+        "- Check spelling carefully; avoid typos, weird word mashups, or awkward phrasing.\n"
+        "- End each of the 3 sentences with '။'.\n"
+        "- Return ONLY valid JSON with keys: title, narration, caption.\n"
         f"Topic: {topic}"
     )
     payload = {
         "model": model_name,
         "messages": [
-            {"role": "system", "content": "Output only clean JSON without markdown fences."},
+            {
+                "role": "system",
+                "content": "You write engaging Burmese stories with accurate spelling. Output ONLY valid JSON.",
+            },
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.6,
+        "temperature": 0.75,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -120,21 +132,21 @@ def _post_chat_completion(
     content = parsed["choices"][0]["message"]["content"].strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.IGNORECASE).strip()
     data = json.loads(content)
-    narration = re.sub(r"\s+", " ", str(data.get("narration", ""))).strip()
+    narration = sanitize_burmese_text(str(data.get("narration", "")))
     if not narration:
         return None
     return {
-        "title": str(data.get("title") or f"{topic} | Short").strip(),
+        "title": sanitize_burmese_text(str(data.get("title") or f"{topic} | Short")),
         "narration": narration,
-        "caption": str(data.get("caption") or f"{topic} အကြောင်း ဗီဒီယိုတိုလေး။ #Shorts").strip(),
+        "caption": sanitize_burmese_text(str(data.get("caption") or f"{topic} — ဇာတ်လမ်းတိုလေး။ #Shorts")),
     }
 
 
 def _call_external_llm_sync(topic: str) -> dict | None:
-    # 1. Groq first (best reasoning + multilingual models)
+    # 1. Groq first (reasoning + multilingual)
     if GROQ_API_KEY:
         groq_candidates: list[str] = []
-        for m in [GROQ_MODEL, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]:
+        for m in [GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
             if m and m not in groq_candidates:
                 groq_candidates.append(m)
 
@@ -181,7 +193,7 @@ def _call_external_llm_sync(topic: str) -> dict | None:
 
 
 async def build_short_script(topic: str) -> dict:
-    clean = re.sub(r"\s+", " ", topic).strip() or "စကားထာတစ်ပုဒ်"
+    clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
     if GROQ_API_KEY or LLM_API_KEY:
         try:
             ai_script = await asyncio.to_thread(_call_external_llm_sync, clean)
@@ -195,7 +207,7 @@ async def build_short_script(topic: str) -> dict:
 
 async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
-    spoken = re.sub(r"\s+", " ", text).strip()
+    spoken = sanitize_burmese_text(text)
     await asyncio.wait_for(
         edge_tts.Communicate(text=spoken, voice=voice).save(str(out_mp3)),
         timeout=45,
@@ -230,88 +242,152 @@ def get_audio_duration(audio_mp3: Path) -> float:
     return 10.0
 
 
-def wrap_by_words(text: str, max_chars_per_line: int = 24, max_lines: int = 3) -> str:
-    words = [w for w in re.sub(r"\s+", " ", text).strip().split(" ") if w]
-    if not words:
-        return ""
+def _wrap_pil_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int, max_lines: int = 3) -> list[str]:
+    clean = sanitize_burmese_text(text)
+    if not clean:
+        return []
+    words = clean.split(" ")
     lines: list[str] = []
     current = ""
+
     for w in words:
-        candidate = f"{current} {w}".strip() if current else w
-        if len(candidate) <= max_chars_per_line or not current:
-            current = candidate
+        trial = f"{current} {w}".strip() if current else w
+        bbox = draw.textbbox((0, 0), trial, font=font)
+        if (bbox[2] - bbox[0]) <= max_width or not current:
+            current = trial
         else:
             lines.append(current)
             current = w
             if len(lines) >= max_lines:
                 break
+
     if current and len(lines) < max_lines:
         lines.append(current)
-    return "\n".join(lines)
+    return lines
 
 
 def split_subtitle_chunks(text: str, chunks: int = 3) -> list[str]:
-    clean = re.sub(r"\s+", " ", text).strip()
+    clean = sanitize_burmese_text(text)
     parts = [p.strip() for p in re.split(r"(?<=[။\.\!\?])\s*", clean) if p.strip()]
     if not parts:
-        return [wrap_by_words(clean)]
+        return [clean]
     if len(parts) <= chunks:
-        return [wrap_by_words(p) for p in parts]
+        return parts
     grouped: list[str] = []
     step = max(1, (len(parts) + chunks - 1) // chunks)
     for i in range(0, len(parts), step):
-        merged = " ".join(parts[i:i + step])
-        grouped.append(wrap_by_words(merged))
+        merged = " ".join(parts[i:i + step]).strip()
+        if merged:
+            grouped.append(merged)
     return grouped[:chunks]
+
+
+def _make_subtitle_card_png(chunk_text: str, font_path: Path, out_card_png: Path) -> None:
+    card_w, card_h = 640, 220
+    img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.truetype(str(font_path), size=30)
+
+    lines = _wrap_pil_lines(draw, chunk_text, font=font, max_width=580, max_lines=3)
+    line_h = 44
+    total_h = len(lines) * line_h
+    pad_x, pad_y = 24, 18
+
+    box_w = min(card_w - 20, max(
+        [draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0] for ln in lines] or [200]
+    ) + pad_x * 2)
+    box_h = total_h + pad_y * 2
+    x0 = (card_w - box_w) // 2
+    y0 = max(10, (card_h - box_h) // 2)
+
+    draw.rounded_rectangle(
+        [x0, y0, x0 + box_w, y0 + box_h],
+        radius=16,
+        fill=(10, 15, 25, 205),
+    )
+
+    y_cursor = y0 + pad_y
+    for ln in lines:
+        bbox = draw.textbbox((0, 0), ln, font=font)
+        lw = bbox[2] - bbox[0]
+        lx = (card_w - lw) // 2
+        draw.text((lx, y_cursor), ln, font=font, fill=(255, 255, 255, 255))
+        y_cursor += line_h
+
+    img.save(out_card_png)
 
 
 def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    vf_parts = [
-        "scale=720:1280:force_original_aspect_ratio=decrease",
-        "pad=720:1280:(ow-iw)/2:(oh-ih)/2",
-        "format=yuv420p",
-    ]
     font_exists = FONT_PATH.exists()
     print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
 
     created_files: list[Path] = []
+    inputs = [
+        "-loop", "1", "-r", "10", "-i", str(img_png),
+        "-i", str(audio_mp3),
+    ]
+
     if subtitle_text and font_exists:
         chunks = split_subtitle_chunks(subtitle_text, chunks=3)
         duration = get_audio_duration(audio_mp3)
         slot = duration / len(chunks)
-        font_str = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
+
+        filter_lines = [
+            "[0:v]scale=720:1280:force_original_aspect_ratio=decrease,"
+            "pad=720:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p[base]"
+        ]
+        prev_label = "[base]"
 
         for idx, chunk in enumerate(chunks):
-            sub_file = out_mp4.parent / f"sub_{idx}.txt"
-            sub_file.write_text(chunk, encoding="utf-8")
-            created_files.append(sub_file)
+            card_path = out_mp4.parent / f"sub_card_{idx}.png"
+            _make_subtitle_card_png(chunk, FONT_PATH, card_path)
+            created_files.append(card_path)
+
+            inputs.extend(["-loop", "1", "-r", "10", "-i", str(card_path)])
+            in_idx = idx + 2  # 0=bg, 1=audio, 2+=cards
 
             start_t = round(idx * slot, 2)
             end_t = round(duration if idx == len(chunks) - 1 else (idx + 1) * slot, 2)
-            sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
+            next_label = f"[v{idx}]"
 
-            drawtext = (
-                f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
-                "fontcolor=white:fontsize=28:line_spacing=10:"
-                "box=1:boxcolor=black@0.7:boxborderw=12:"
-                "x=max(40\\,(w-text_w)/2):y=h*0.72-text_h/2:"
-                f"enable='between(t,{start_t},{end_t})'"
+            filter_lines.append(
+                f"{prev_label}[{in_idx}:v]overlay=x=(W-w)/2:y=H*0.66:"
+                f"enable='between(t,{start_t},{end_t})'{next_label}"
             )
-            vf_parts.append(drawtext)
+            prev_label = next_label
 
-    cmd = [
-        "ffmpeg", "-y",
-        "-threads", "1",
-        "-loop", "1", "-r", "10", "-i", str(img_png),
-        "-i", str(audio_mp3),
-        "-vf", ",".join(vf_parts),
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
-        "-threads", "1",
-        "-c:a", "aac", "-b:a", "96k",
-        "-shortest",
-        str(out_mp4),
-    ]
+        filter_complex = ";".join(filter_lines)
+        cmd = [
+            "ffmpeg", "-y",
+            "-threads", "1",
+            *inputs,
+            "-filter_complex", filter_complex,
+            "-map", prev_label,
+            "-map", "1:a",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
+            "-threads", "1",
+            "-c:a", "aac", "-b:a", "96k",
+            "-shortest",
+            str(out_mp4),
+        ]
+    else:
+        vf_str = (
+            "scale=720:1280:force_original_aspect_ratio=decrease,"
+            "pad=720:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+        )
+        cmd = [
+            "ffmpeg", "-y",
+            "-threads", "1",
+            *inputs,
+            "-vf", vf_str,
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
+            "-threads", "1",
+            "-c:a", "aac", "-b:a", "96k",
+            "-shortest",
+            str(out_mp4),
+        ]
+
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         if res.returncode != 0:
