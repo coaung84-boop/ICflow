@@ -2,6 +2,7 @@ import os
 import re
 import asyncio
 import subprocess
+import textwrap
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -11,6 +12,7 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 WORK_DIR = Path("tmp_shorts")
+FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -63,19 +65,56 @@ def make_placeholder_image(out_png: Path) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path) -> None:
+def wrap_subtitle_text(text: str, width: int = 24, max_lines: int = 4) -> str:
+    clean = re.sub(r"\s+", " ", text).strip()
+    lines = textwrap.wrap(clean, width=width)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = lines[-1].rstrip(" .") + "..."
+    escaped = [
+        line.replace("\\", "\\\\")
+            .replace(":", "\\:")
+            .replace("'", "\\'")
+            .replace("%", "\\%")
+        for line in lines
+    ]
+    return "\n".join(escaped)
+
+
+def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    vf_parts = [
+        "scale=1080:1920:force_original_aspect_ratio=decrease",
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2",
+        "format=yuv420p",
+    ]
+    sub_file = out_mp4.parent / "sub.txt"
+
+    if subtitle_text and FONT_PATH.exists():
+        sub_txt = wrap_subtitle_text(subtitle_text)
+        sub_file.write_text(sub_txt, encoding="utf-8")
+        font_esc = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
+        txt_esc = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
+        drawtext = (
+            f"drawtext=fontfile='{font_esc}':textfile='{txt_esc}':"
+            "fontcolor=white:fontsize=46:line_spacing=14:"
+            "box=1:boxcolor=black@0.55:boxborderw=20:"
+            "x=(w-text_w)/2:y=h*0.72-text_h/2"
+        )
+        vf_parts.append(drawtext)
+
     cmd = [
         "ffmpeg", "-y",
         "-loop", "1", "-r", "15", "-i", str(img_png),
         "-i", str(audio_mp3),
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p",
+        "-vf", ",".join(vf_parts),
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-tune", "stillimage",
         "-c:a", "aac", "-b:a", "128k",
         "-shortest",
         str(out_mp4),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
@@ -94,13 +133,20 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     job_dir = WORK_DIR / job_id
     mp3_path = job_dir / "voice.mp3"
     img_path = job_dir / "bg.png"
+    sub_path = job_dir / "sub.txt"
     mp4_path = job_dir / "out.mp4"
 
     try:
         script = build_short_script(topic)
         await make_voice(script["narration"], mp3_path)
         await asyncio.to_thread(make_placeholder_image, img_path)
-        await asyncio.to_thread(render_short_mp4, img_path, mp3_path, mp4_path)
+        await asyncio.to_thread(
+            render_short_mp4,
+            img_path,
+            mp3_path,
+            mp4_path,
+            script["narration"],
+        )
 
         with open(mp4_path, "rb") as vid:
             await update.message.reply_video(
@@ -111,7 +157,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     except Exception as e:
         await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
     finally:
-        for p in (mp3_path, img_path, mp4_path):
+        for p in (mp3_path, img_path, sub_path, mp4_path):
             if p.exists():
                 p.unlink(missing_ok=True)
         if job_dir.exists():
