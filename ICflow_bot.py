@@ -73,20 +73,13 @@ def make_placeholder_image(out_png: Path) -> None:
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def wrap_subtitle_text(text: str, width: int = 24, max_lines: int = 4) -> str:
+def wrap_subtitle_text(text: str, width: int = 22, max_lines: int = 4) -> str:
     clean = re.sub(r"\s+", " ", text).strip()
     lines = textwrap.wrap(clean, width=width)
     if len(lines) > max_lines:
         lines = lines[:max_lines]
         lines[-1] = lines[-1].rstrip(" .") + "..."
-    escaped = [
-        line.replace("\\", "\\\\")
-            .replace(":", "\\:")
-            .replace("'", "\\'")
-            .replace("%", "\\%")
-        for line in lines
-    ]
-    return "\n".join(escaped)
+    return "\n".join(lines)
 
 
 def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
@@ -97,16 +90,18 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
         "format=yuv420p",
     ]
     sub_file = out_mp4.parent / "sub.txt"
+    font_exists = FONT_PATH.exists()
+    print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
 
-    if subtitle_text and FONT_PATH.exists():
+    if subtitle_text and font_exists:
         sub_txt = wrap_subtitle_text(subtitle_text, width=22, max_lines=4)
         sub_file.write_text(sub_txt, encoding="utf-8")
-        font_str = str(FONT_PATH).replace("\\", "/")
-        sub_str = str(sub_file).replace("\\", "/")
+        font_str = str(FONT_PATH.resolve()).replace("\\", "/").replace(":", "\\:")
+        sub_str = str(sub_file.resolve()).replace("\\", "/").replace(":", "\\:")
         drawtext = (
-            f"drawtext=fontfile={font_str}:textfile={sub_str}:"
+            f"drawtext=fontfile='{font_str}':textfile='{sub_str}':"
             "fontcolor=white:fontsize=34:line_spacing=10:"
-            "box=1:boxcolor=black@0.55:boxborderw=14:"
+            "box=1:boxcolor=black@0.65:boxborderw=16:"
             "x=(w-text_w)/2:y=h*0.72-text_h/2"
         )
         vf_parts.append(drawtext)
@@ -127,7 +122,7 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
     if res.returncode != 0:
         print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
         raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
-
+        
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
