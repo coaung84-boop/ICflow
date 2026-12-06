@@ -367,33 +367,37 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _fit_aspect_9_16(rgb: Image.Image, target_w: int = 720, target_h: int = 1280, bg_color=(18, 28, 46)) -> Image.Image:
+    """Fits image inside 9:16 (720x1280) without stretching or distorting aspect ratio."""
+    w, h = rgb.size
+    scale = min(target_w / max(1, w), target_h / max(1, h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    resized = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
+    canvas = Image.new("RGB", (target_w, target_h), bg_color)
+    canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
+    return canvas
+
+
 def _normalize_bg_to_720x1280(src_path: Path, out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgb = im.convert("RGB")
-        # Cover 720x1280 cleanly with slight overscan so camera has subtle breathing room
-        target_w, target_h = 768, 1344
-        w, h = rgb.size
-        scale = max(target_w / max(1, w), target_h / max(1, h))
-        nw = max(target_w, int(round(w * scale)))
-        nh = max(target_h, int(round(h * scale)))
-        resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
-        left = max(0, (nw - target_w) // 2)
-        top = max(0, (nh - target_h) // 2)
-        cropped = resized.crop((left, top, left + target_w, top + target_h))
+        # Fit aspect ratio cleanly inside 720x1280 without stretching
+        bg_col = (18, 10, 28) if eerie else (20, 54, 93)
+        fitted = _fit_aspect_9_16(rgb, 720, 1280, bg_color=bg_col)
         if eerie:
-            # Subtle dark moody tint
-            dark_overlay = Image.new("RGB", cropped.size, (18, 10, 28))
-            cropped = Image.blend(cropped, dark_overlay, alpha=0.25)
-        cropped.save(out_png, format="PNG")
+            dark_overlay = Image.new("RGB", fitted.size, (18, 10, 28))
+            fitted = Image.blend(fitted, dark_overlay, alpha=0.22)
+        fitted.save(out_png, format="PNG")
 
 
-def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 340, max_h: int = 440) -> Path:
+def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 300, max_h: int = 380) -> Path:
     """
-    Prepares a character layer as RGBA PNG.
-    If the image already has transparency, preserves alpha cleanly.
-    If opaque, removes uniform corner background where safe while keeping character intact.
+    Prepares a character layer as RGBA PNG while preserving original aspect ratio.
+    Uses fast floodfill/channel mask instead of slow Python pixel loops.
     """
+    from PIL import ImageChops, ImageStat
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgba = im.convert("RGBA")
@@ -402,41 +406,41 @@ def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 340, max
         has_alpha = extrema[0] < 250
 
         if not has_alpha:
-            # Estimate background color from top-left pixel if uniform-ish
-            px = rgba.load()
-            bg_r, bg_g, bg_b, _ = px[0, 0]
-            w0, h0 = rgba.size
+            rgb = rgba.convert("RGB")
+            w0, h0 = rgb.size
+            px = rgb.load()
             corners = [px[0, 0], px[w0 - 1, 0], px[0, h0 - 1], px[w0 - 1, h0 - 1]]
-            near_bg = sum(
-                1 for r, g, b, _ in corners
-                if abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) < 45
-            )
-            if near_bg >= 3:
-                new_alpha = []
-                for r, g, b, _ in rgba.getdata():
-                    dist = abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b)
-                    if dist < 38:
-                        new_alpha.append(0)
-                    elif dist < 70:
-                        new_alpha.append(int(255 * ((dist - 38) / 32.0)))
-                    else:
-                        new_alpha.append(255)
-                rgba.putalpha(Image.new("L", rgba.size))
-                rgba.getchannel("A").putdata(new_alpha)
+            # Pick most common corner color
+            bg_rgb = max(corners, key=lambda c: corners.count(c))
+            # Check if corners are bright/near-white or uniform background
+            stat = ImageStat.Stat(rgb)
+            if sum(bg_rgb) > 660 or max(stat.stddev) < 45:
+                bg_img = Image.new("RGB", rgb.size, bg_rgb)
+                diff = ImageChops.difference(rgb, bg_img).convert("L")
+                mask = diff.point(lambda p: 0 if p < 28 else (255 if p > 55 else int((p - 28) * 255 / 27)))
+                # Floodfill from borders to remove outer background safely
+                seed_mask = mask.copy()
+                ImageDraw.floodfill(seed_mask, (0, 0), 128, thresh=10)
+                ImageDraw.floodfill(seed_mask, (w0 - 1, 0), 128, thresh=10)
+                ImageDraw.floodfill(seed_mask, (0, h0 - 1), 128, thresh=10)
+                ImageDraw.floodfill(seed_mask, (w0 - 1, h0 - 1), 128, thresh=10)
+                final_alpha = seed_mask.point(lambda p: 0 if p == 128 else 255)
+                rgba.putalpha(final_alpha)
 
-        # Trim transparent border if present
         bbox = rgba.getchannel("A").getbbox()
         if bbox:
-            rgba = rgba.crop(bbox)
+            cropped = rgba.crop(bbox)
+            # Only keep crop if it has meaningful content
+            if cropped.width >= 20 and cropped.height >= 20:
+                rgba = cropped
 
         w, h = rgba.size
         scale = min(max_w / max(1, w), max_h / max(1, h))
         nw = max(32, int(round(w * scale)))
         nh = max(32, int(round(h * scale)))
-        resized = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+        resized = rgba.resize((nw, nh), Image.Resampling.BILINEAR)
         resized.save(out_png, format="PNG")
     return out_png
-
 
 def _make_2d_character_animation_clip(
     bg_png: Path,
@@ -451,68 +455,53 @@ def _make_2d_character_animation_clip(
     has distinct 2D cartoon motion (bounce, tilt/sway, position shift/reaction) over the background.
     """
     dur = max(5.0, round(seg_dur, 2))
-    fps = 15
-    total_frames = max(15, int(round(dur * fps)))
+    fps = 12
+    total_frames = max(12, int(round(dur * fps)))
 
     with Image.open(bg_png) as bg_im:
-        bg_base = bg_im.convert("RGB")
+        bg_base = _fit_aspect_9_16(bg_im.convert("RGB"), 720, 1280)
 
     chars: list[Image.Image] = []
     for cp in char_pngs[:3]:
         if cp.exists():
             chars.append(Image.open(cp).convert("RGBA"))
 
-    # If no separate character layers were provided, split bg_base into left/right subtle 2D cutouts
-    if not chars:
-        w, h = bg_base.size
-        c_left = _prepare_character_rgba(bg_png, out_clip.parent / f"_auto_c0_{scene_idx}.png", max_w=280, max_h=360)
-        chars.append(Image.open(c_left).convert("RGBA"))
-
-    # Anchor x-positions for 1, 2, or 3 characters in 720x1280 frame
     num_c = len(chars)
     if num_c == 1:
         base_xs = [360]
     elif num_c == 2:
-        base_xs = [215, 505]
+        base_xs = [210, 510]
     else:
-        base_xs = [165, 360, 555]
+        base_xs = [160, 360, 560]
 
-    base_y = 740  # lower-mid 9:16 stage leaving upper space for scene & lower space for subtitles
+    base_y = 660
 
     raw_rgb_path = out_clip.parent / f"_anim_raw_{scene_idx}.rgb"
     try:
         with open(raw_rgb_path, "wb") as raw_f:
             for f_i in range(total_frames):
                 t = f_i / float(fps)
-
-                # Subtle camera drift on background (768x1344 -> 720x1280)
-                bg_pan_x = int(round(24 * (0.5 + 0.5 * math.sin(t * 0.6 + scene_idx))))
-                bg_pan_y = int(round(32 * (0.5 + 0.5 * math.cos(t * 0.5 + scene_idx))))
-                frame = bg_base.crop((bg_pan_x, bg_pan_y, bg_pan_x + 720, bg_pan_y + 1280)).copy()
+                frame = bg_base.copy()
 
                 for c_idx, ch in enumerate(chars):
-                    phase = t * (4.2 + c_idx * 0.7) + (c_idx * 1.4) + (scene_idx * 0.9)
+                    phase = t * (4.0 + c_idx * 0.6) + (c_idx * 1.4) + (scene_idx * 0.9)
 
-                    # 2D animation motion per scene & character
                     if scene_idx % 3 == 0:
-                        # Scene 0: lively cheerful bounce & gentle sway
-                        hop_y = -abs(math.sin(phase)) * 22.0
-                        sway_x = math.sin(phase * 0.65) * 14.0
-                        tilt_deg = math.sin(phase * 0.8) * 7.5
-                        scale_mul = 1.0 + 0.04 * math.sin(phase)
+                        hop_y = -abs(math.sin(phase)) * 20.0
+                        sway_x = math.sin(phase * 0.65) * 12.0
+                        tilt_deg = math.sin(phase * 0.8) * 7.0
+                        scale_mul = 1.0 + 0.03 * math.sin(phase)
                     elif scene_idx % 3 == 1:
-                        # Scene 1: energetic action / clash / expressive push & shake
                         dir_sign = -1.0 if c_idx == 0 else (1.0 if c_idx == 1 else 0.5)
-                        hop_y = -abs(math.sin(phase * 1.35)) * 28.0
-                        sway_x = dir_sign * (18.0 + 16.0 * math.sin(phase * 1.5))
-                        tilt_deg = dir_sign * (10.0 * math.sin(phase * 1.4))
-                        scale_mul = 1.0 + 0.07 * abs(math.sin(phase * 1.2))
+                        hop_y = -abs(math.sin(phase * 1.3)) * 26.0
+                        sway_x = dir_sign * (16.0 + 14.0 * math.sin(phase * 1.4))
+                        tilt_deg = dir_sign * (9.5 * math.sin(phase * 1.3))
+                        scale_mul = 1.0 + 0.05 * abs(math.sin(phase * 1.1))
                     else:
-                        # Scene 2: warm resolution / friendly wave & calm breathing
                         hop_y = -abs(math.sin(phase * 0.85)) * 14.0
                         sway_x = math.cos(phase * 0.55) * 10.0
-                        tilt_deg = math.cos(phase * 0.7) * 5.5
-                        scale_mul = 1.0 + 0.03 * math.cos(phase * 0.8)
+                        tilt_deg = math.cos(phase * 0.7) * 5.0
+                        scale_mul = 1.0 + 0.025 * math.cos(phase * 0.8)
 
                     cw, ch_h = ch.size
                     nw = max(24, int(round(cw * scale_mul)))
@@ -535,12 +524,12 @@ def _make_2d_character_animation_clip(
             "-r", str(fps),
             "-i", str(raw_rgb_path),
             "-an",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
             "-pix_fmt", "yuv420p",
             "-threads", "1",
             str(out_clip),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if res.returncode != 0:
             print(f"[2D ANIM STDERR] scene={scene_idx}: {res.stderr[-400:]}", flush=True)
             raise RuntimeError(f"2d animation clip failed ({res.returncode}): {res.stderr[-200:]}")
@@ -789,7 +778,7 @@ def render_2d_story_mp4(
         ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
         if res.returncode != 0:
             print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
             raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
