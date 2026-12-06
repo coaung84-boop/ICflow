@@ -481,13 +481,14 @@ def _try_download_video_clip_from_provider(
 
 def _make_motion_clip_from_image(img_path: Path, out_clip: Path, seg_dur: float, idx: int) -> None:
     dur = max(1.5, round(seg_dur, 2))
+    t_expr = "(n/12.0)"
     pan_x = (
-        "min(iw-ow,max(0,(iw-ow)*(0.5+0.25*sin(t*0.7))))"
+        f"min(iw-ow,max(0,(iw-ow)*(0.5+0.25*sin({t_expr}*0.7))))"
         if idx % 2 == 0
-        else "min(iw-ow,max(0,(iw-ow)*(0.5-0.25*cos(t*0.7))))"
+        else f"min(iw-ow,max(0,(iw-ow)*(0.5-0.25*cos({t_expr}*0.7))))"
     )
-    pan_y = "min(ih-oh,max(0,(ih-oh)*(0.5+0.15*cos(t*0.5))))"
-    vf_str = f"scale=900:1600,crop=720:1280:{pan_x}:{pan_y},fps=12,format=yuv420p"
+    pan_y = f"min(ih-oh,max(0,(ih-oh)*(0.5+0.15*cos({t_expr}*0.5))))"
+    vf_str = f"scale=900:1600,crop=720:1280:'{pan_x}':'{pan_y}',fps=12,format=yuv420p"
     cmd = [
         "ffmpeg", "-y",
         "-threads", "1",
@@ -498,7 +499,10 @@ def _make_motion_clip_from_image(img_path: Path, out_clip: Path, seg_dur: float,
         "-threads", "1",
         str(out_clip),
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        print(f"[MOTION CLIP STDERR] scene={idx}: {res.stderr[-400:]}", flush=True)
+        raise RuntimeError(f"motion clip failed ({res.returncode}): {res.stderr[-200:]}")
 
 
 def get_audio_duration(audio_mp3: Path) -> float:
