@@ -255,17 +255,45 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural",
     )
 
 
-def make_placeholder_image(out_png: Path) -> None:
+def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
+    bg_hex = "#160A18" if eerie else "#0F2544"
     cmd = [
         "ffmpeg", "-y",
         "-f", "lavfi",
-        "-i", "color=c=#141E30:s=720x1280:d=1",
+        "-i", f"color=c={bg_hex}:s=720x1280:d=1",
         "-frames:v", "1",
         str(out_png),
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+
+def make_placeholder_image(out_png: Path, eerie: bool = False, topic: str = "") -> None:
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    mood_desc = (
+        "dark moody atmospheric scene, subtle eerie shadows, cinematic lighting, no text, no watermark"
+        if eerie
+        else "clean modern cinematic scene, soft depth of field, warm-cool balanced lighting, no text, no watermark"
+    )
+    subject = topic.strip() if topic.strip() else "abstract visual story"
+    prompt = f"{subject}, {mood_desc}, vertical 9:16 composition"
+    encoded_prompt = urlrequest.quote(prompt)
+    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=720&height=1280&nologo=true"
+
+    try:
+        req = urlrequest.Request(url, headers={"User-Agent": "ICflowBot/1.0"})
+        with urlrequest.urlopen(req, timeout=25) as resp:
+            img_bytes = resp.read()
+        if not img_bytes:
+            raise RuntimeError("Empty image response")
+        out_png.write_bytes(img_bytes)
+        # Verify valid image with Pillow and normalize size
+        with Image.open(out_png) as im:
+            im.convert("RGB").resize((720, 1280)).save(out_png, format="PNG")
+        print("[AI VISUAL SUCCESS] provider=pollinations", flush=True)
+    except Exception as e:
+        print(f"[AI VISUAL FALLBACK] {type(e).__name__}: {e}", flush=True)
+        _fallback_solid_image(out_png, eerie=eerie)
 
 def get_audio_duration(audio_mp3: Path) -> float:
     cmd = [
@@ -509,7 +537,7 @@ async def _render_and_send_confirmed_story(
         print("[STEP 1] Generating voice...", flush=True)
         await make_voice(narration, mp3_path, eerie=_is_eerie_topic(topic))
         print("[STEP 2] Generating image & rendering mp4...", flush=True)
-        await asyncio.to_thread(make_placeholder_image, img_path)
+        await asyncio.to_thread(make_placeholder_image, img_path, is_eerie, topic)
         await asyncio.to_thread(
             render_short_mp4,
             img_path,
