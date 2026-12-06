@@ -131,8 +131,8 @@ def _make_2d_character_animation_clip(
     overlay_badge_png: Path | None = None,
 ) -> None:
     dur = max(5.0, round(seg_dur, 2))
-    fps = 12
-    total_frames = max(12, int(round(dur * fps)))
+    fps = 10
+    total_frames = max(10, int(round(dur * fps)))
 
     with Image.open(bg_png) as bg_im:
         bg_base = _fit_aspect_9_16(bg_im.convert("RGB"), 720, 1280)
@@ -215,12 +215,12 @@ def _make_2d_character_animation_clip(
             "-r", str(fps),
             "-i", str(raw_rgb_path),
             "-an",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
             "-pix_fmt", "yuv420p",
             "-threads", "1",
             str(out_clip),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
             print(f"[2D ANIM STDERR] scene={scene_idx}: {res.stderr[-400:]}", flush=True)
             raise RuntimeError(f"2d animation clip failed ({res.returncode}): {res.stderr[-200:]}")
@@ -451,7 +451,7 @@ def render_scene_aware_2d_mp4(
         "-c:v", "copy",
         str(merged_video_path),
     ]
-    res_c = subprocess.run(concat_cmd, capture_output=True, text=True, timeout=60)
+    res_c = subprocess.run(concat_cmd, capture_output=True, text=True, timeout=90)
     if res_c.returncode != 0:
         raise RuntimeError(f"ffmpeg concat failed: {res_c.stderr[-200:]}")
 
@@ -468,7 +468,7 @@ def render_scene_aware_2d_mp4(
             _make_subtitle_card_png(chunk, FONT_PATH, card_path)
             created_files.append(card_path)
 
-            inputs.extend(["-loop", "1", "-r", "12", "-i", str(card_path)])
+            inputs.extend(["-loop", "1", "-r", "10", "-i", str(card_path)])
             card_in_idx = 2 + idx
             st, et = windows[idx]
             next_label = f"[subv{idx}]"
@@ -491,7 +491,7 @@ def render_scene_aware_2d_mp4(
             "-map", prev_label,
             "-map", "[aout]",
             "-t", f"{total_clip_dur:.2f}",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
             "-threads", "1",
             "-c:a", "aac", "-b:a", "96k",
             str(out_mp4),
@@ -511,7 +511,7 @@ def render_scene_aware_2d_mp4(
         ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         if res.returncode != 0:
             print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
             raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
