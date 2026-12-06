@@ -98,23 +98,22 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _fit_aspect_9_16(rgb: Image.Image, target_w: int = 720, target_h: int = 1280, bg_color=(18, 28, 46)) -> Image.Image:
+def _fill_9_16_crop(rgb: Image.Image, target_w: int = 720, target_h: int = 1280) -> Image.Image:
     w, h = rgb.size
-    scale = min(target_w / max(1, w), target_h / max(1, h))
-    nw = max(1, int(round(w * scale)))
-    nh = max(1, int(round(h * scale)))
+    scale = max(target_w / max(1, w), target_h / max(1, h))
+    nw = max(target_w, int(round(w * scale)))
+    nh = max(target_h, int(round(h * scale)))
     resized = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
-    canvas = Image.new("RGB", (target_w, target_h), bg_color)
-    canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
-    return canvas
+    left = max(0, (nw - target_w) // 2)
+    top = max(0, (nh - target_h) // 2)
+    return resized.crop((left, top, left + target_w, top + target_h))
 
 
 def _normalize_bg_to_720x1280(src_path: Path, out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgb = im.convert("RGB")
-        bg_col = (18, 10, 28) if eerie else (20, 54, 93)
-        fitted = _fit_aspect_9_16(rgb, 720, 1280, bg_color=bg_col)
+        fitted = _fill_9_16_crop(rgb, 720, 1280)
         if eerie:
             dark_overlay = Image.new("RGB", fitted.size, (18, 10, 28))
             fitted = Image.blend(fitted, dark_overlay, alpha=0.22)
@@ -135,7 +134,7 @@ def _make_2d_character_animation_clip(
     total_frames = max(10, int(round(dur * fps)))
 
     with Image.open(bg_png) as bg_im:
-        bg_base = _fit_aspect_9_16(bg_im.convert("RGB"), 720, 1280)
+        bg_base = _fill_9_16_crop(bg_im.convert("RGB"), 720, 1280)
 
     chars: list[Image.Image] = []
     for cp in char_pngs[:3]:
