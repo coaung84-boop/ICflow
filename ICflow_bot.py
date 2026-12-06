@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import math
 import uuid
 import time
 import asyncio
@@ -54,8 +55,12 @@ FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
 PENDING_STORIES_FILE = Path("/tmp/icflow_pending_stories.json")
 VIDEO_ROTATION_FILE = Path("/tmp/icflow_video_rotation.json")
 REF_PHOTOS_DIR = Path("/tmp/icflow_ref_photos")
+LAYERS_DIR = Path("/tmp/icflow_layers")
+
 _PENDING_EDITS: dict[int, str] = {}
 _PENDING_IMAGE_JOBS: dict[str, dict] = {}
+_PHOTO_UPLOAD_MODE: dict[int, str] = {}  # "bg" or "char"
+_USER_LAYER_SETS: dict[int, dict] = {}  # user_id -> {"bg": str, "chars": list[str]}
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -246,13 +251,43 @@ async def build_short_script(topic: str) -> dict:
     return build_fallback_script(clean)
 
 
-async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural", eerie: bool = False) -> None:
+def get_audio_duration(audio_mp3: Path) -> float:
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "json",
+        str(audio_mp3),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if res.returncode == 0:
+        data = json.loads(res.stdout or "{}")
+        dur = float(data.get("format", {}).get("duration") or 0.0)
+        if dur > 0:
+            return dur
+    return 10.0
+
+
+def _format_tts_rate(pct: int) -> str:
+    clamped = max(-35, min(25, int(pct)))
+    return f"{clamped:+d}%"
+
+
+async def make_voice(
+    text: str,
+    out_mp3: Path,
+    voice: str = "my-MM-NilarNeural",
+    eerie: bool = False,
+    target_min_sec: float = 20.0,
+) -> float:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = sanitize_burmese_text(text)
     if not spoken:
-        return
-    rate = "-4%" if eerie else "+3%"
+        return 0.0
+
+    base_pct = -4 if eerie else 3
     pitch = "-1Hz" if eerie else "+2Hz"
+    rate = _format_tts_rate(base_pct)
+
     await asyncio.wait_for(
         edge_tts.Communicate(
             text=spoken,
@@ -263,8 +298,28 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural",
         timeout=45,
     )
 
+    cur_dur = await asyncio.to_thread(get_audio_duration, out_mp3)
+    if target_min_sec > 0 and 0.5 < cur_dur < target_min_sec:
+        ratio = cur_dur / target_min_sec
+        adj_pct = max(-30, int(round((ratio - 1.0) * 100)))
+        if adj_pct < base_pct:
+            adj_rate = _format_tts_rate(adj_pct)
+            print(f"[TTS SYNC] cur={cur_dur:.2f}s target={target_min_sec:.2f}s rate={adj_rate}", flush=True)
+            await asyncio.wait_for(
+                edge_tts.Communicate(
+                    text=spoken,
+                    voice=voice,
+                    rate=adj_rate,
+                    pitch=pitch,
+                ).save(str(out_mp3)),
+                timeout=45,
+            )
+            cur_dur = await asyncio.to_thread(get_audio_duration, out_mp3)
 
-def _split_story_segments(text: str, parts_count: int = 5) -> list[str]:
+    return cur_dur
+
+
+def _split_story_segments(text: str, parts_count: int = 3) -> list[str]:
     clean = sanitize_burmese_text(text)
     if not clean:
         return [""] * parts_count
@@ -299,38 +354,9 @@ def _split_story_segments(text: str, parts_count: int = 5) -> list[str]:
     return segments
 
 
-def _build_scene_prompts(topic: str, narration: str, eerie: bool = False, scene_count: int = 5) -> list[str]:
-    chunks = _split_story_segments(narration, parts_count=scene_count)
-    while len(chunks) < scene_count:
-        chunks.append(topic or "story scene")
-
-    base_tone = (
-        "dark moody atmospheric scene, mysterious shadows, cinematic film lighting, expressive human character, no text, no watermark"
-        if eerie
-        else "cinematic storytelling scene, expressive human character in natural action, warm morning or soft ambient light, realistic emotion, no text, no watermark"
-    )
-    scene_angles = [
-        "wide establishing shot introducing the character and environment",
-        "medium shot showing character expression and beginning of action",
-        "close-up emotional reaction and key moment of the story",
-        "dynamic movement shot showing progression and interaction",
-        "cinematic closing shot with reflective mood and atmospheric depth",
-    ]
-    prompts: list[str] = []
-    for idx in range(scene_count):
-        c_txt = chunks[idx][:110]
-        ang = scene_angles[idx % len(scene_angles)]
-        p = (
-            f"{base_tone}, {ang}, "
-            f"inspired by topic '{topic}' and scene '{c_txt}', vertical 9:16 framing"
-        )
-        prompts.append(p)
-    return prompts
-
-
 def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    bg_hex = "#160A18" if eerie else "#0F2544"
+    bg_hex = "#160A18" if eerie else "#14365D"
     cmd = [
         "ffmpeg", "-y",
         "-f", "lavfi",
@@ -341,209 +367,192 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _normalize_image_to_720x1280(src_path: Path, out_png: Path) -> None:
+def _normalize_bg_to_720x1280(src_path: Path, out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgb = im.convert("RGB")
-        # Fit inside 720x1280 and pad cleanly without stretching
+        # Cover 720x1280 cleanly with slight overscan so camera has subtle breathing room
+        target_w, target_h = 768, 1344
         w, h = rgb.size
-        scale = min(720.0 / max(1, w), 1280.0 / max(1, h))
-        nw = max(1, int(round(w * scale)))
-        nh = max(1, int(round(h * scale)))
-        resized = rgb.resize((nw, nh))
-        canvas = Image.new("RGB", (720, 1280), (15, 23, 42))
-        canvas.paste(resized, ((720 - nw) // 2, (1280 - nh) // 2))
-        canvas.save(out_png, format="PNG")
+        scale = max(target_w / max(1, w), target_h / max(1, h))
+        nw = max(target_w, int(round(w * scale)))
+        nh = max(target_h, int(round(h * scale)))
+        resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+        left = max(0, (nw - target_w) // 2)
+        top = max(0, (nh - target_h) // 2)
+        cropped = resized.crop((left, top, left + target_w, top + target_h))
+        if eerie:
+            # Subtle dark moody tint
+            dark_overlay = Image.new("RGB", cropped.size, (18, 10, 28))
+            cropped = Image.blend(cropped, dark_overlay, alpha=0.25)
+        cropped.save(out_png, format="PNG")
 
 
-def _download_pollinations_scene(prompt: str, out_png: Path, eerie: bool = False) -> None:
+def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 340, max_h: int = 440) -> Path:
+    """
+    Prepares a character layer as RGBA PNG.
+    If the image already has transparency, preserves alpha cleanly.
+    If opaque, removes uniform corner background where safe while keeping character intact.
+    """
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    encoded_prompt = urlrequest.quote(prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=720&height=1280&nologo=true"
-    headers = {"User-Agent": "ICflowBot/1.0"}
-    if POLLINATIONS_API_KEY:
-        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
+    with Image.open(src_path) as im:
+        rgba = im.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        extrema = alpha.getextrema()
+        has_alpha = extrema[0] < 250
 
-    try:
-        req = urlrequest.Request(url, headers=headers)
-        with urlrequest.urlopen(req, timeout=25) as resp:
-            img_bytes = resp.read()
-        if not img_bytes:
-            raise RuntimeError("Empty image response")
-        out_png.write_bytes(img_bytes)
-        _normalize_image_to_720x1280(out_png, out_png)
-        print(f"[AI VISUAL SUCCESS] file={out_png.name}", flush=True)
-    except Exception as e:
-        print(f"[AI VISUAL FALLBACK] file={out_png.name} err={type(e).__name__}: {e}", flush=True)
-        _fallback_solid_image(out_png, eerie=eerie)
+        if not has_alpha:
+            # Estimate background color from top-left pixel if uniform-ish
+            px = rgba.load()
+            bg_r, bg_g, bg_b, _ = px[0, 0]
+            w0, h0 = rgba.size
+            corners = [px[0, 0], px[w0 - 1, 0], px[0, h0 - 1], px[w0 - 1, h0 - 1]]
+            near_bg = sum(
+                1 for r, g, b, _ in corners
+                if abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b) < 45
+            )
+            if near_bg >= 3:
+                new_alpha = []
+                for r, g, b, _ in rgba.getdata():
+                    dist = abs(r - bg_r) + abs(g - bg_g) + abs(b - bg_b)
+                    if dist < 38:
+                        new_alpha.append(0)
+                    elif dist < 70:
+                        new_alpha.append(int(255 * ((dist - 38) / 32.0)))
+                    else:
+                        new_alpha.append(255)
+                rgba.putalpha(Image.new("L", rgba.size))
+                rgba.getchannel("A").putdata(new_alpha)
 
+        # Trim transparent border if present
+        bbox = rgba.getchannel("A").getbbox()
+        if bbox:
+            rgba = rgba.crop(bbox)
 
-def make_scene_images(
-    out_dir: Path,
-    eerie: bool = False,
-    topic: str = "",
-    narration: str = "",
-    scene_count: int = 5,
-    ref_photo_path: Path | None = None,
-) -> list[Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prompts = _build_scene_prompts(topic=topic, narration=narration, eerie=eerie, scene_count=scene_count)
-    paths: list[Path] = []
-    for i, pr in enumerate(prompts):
-        p = out_dir / f"scene_{i}.png"
-        if i == 0 and ref_photo_path and ref_photo_path.exists():
-            try:
-                _normalize_image_to_720x1280(ref_photo_path, p)
-                print(f"[REF PHOTO USED] file={p.name}", flush=True)
-                paths.append(p)
-                continue
-            except Exception as e:
-                print(f"[REF PHOTO FALLBACK] err={type(e).__name__}: {e}", flush=True)
-        _download_pollinations_scene(pr, p, eerie=eerie)
-        paths.append(p)
-    return paths
+        w, h = rgba.size
+        scale = min(max_w / max(1, w), max_h / max(1, h))
+        nw = max(32, int(round(w * scale)))
+        nh = max(32, int(round(h * scale)))
+        resized = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+        resized.save(out_png, format="PNG")
+    return out_png
 
 
-def make_placeholder_image(out_png: Path, eerie: bool = False, topic: str = "") -> None:
-    prompts = _build_scene_prompts(topic=topic, narration=topic, eerie=eerie, scene_count=5)
-    _download_pollinations_scene(prompts[0], out_png, eerie=eerie)
-
-
-def _get_video_providers() -> list[tuple[str, str]]:
-    urls = list(VIDEO_API_URLS)
-    if VIDEO_API_URL and VIDEO_API_URL not in urls:
-        urls.insert(0, VIDEO_API_URL)
-    providers: list[tuple[str, str]] = []
-    for idx, u in enumerate(urls):
-        key = ""
-        if idx < len(VIDEO_API_KEYS) and VIDEO_API_KEYS[idx]:
-            key = VIDEO_API_KEYS[idx]
-        elif VIDEO_API_KEY:
-            key = VIDEO_API_KEY
-        providers.append((u, key))
-    return providers
-
-
-def _pick_rotating_provider_order(providers: list[tuple[str, str]]) -> list[tuple[int, str, str]]:
-    if not providers:
-        return []
-    last_idx = -1
-    try:
-        if VIDEO_ROTATION_FILE.exists():
-            data = json.loads(VIDEO_ROTATION_FILE.read_text(encoding="utf-8"))
-            last_idx = int(data.get("last_idx", -1))
-    except Exception:
-        last_idx = -1
-
-    start_idx = (last_idx + 1) % len(providers)
-    ordered = [
-        (
-            (start_idx + offset) % len(providers),
-            providers[(start_idx + offset) % len(providers)][0],
-            providers[(start_idx + offset) % len(providers)][1],
-        )
-        for offset in range(len(providers))
-    ]
-    try:
-        VIDEO_ROTATION_FILE.parent.mkdir(parents=True, exist_ok=True)
-        VIDEO_ROTATION_FILE.write_text(json.dumps({"last_idx": start_idx}), encoding="utf-8")
-    except Exception:
-        pass
-    return ordered
-
-
-def _try_download_video_clip_from_provider(
-    api_url: str,
-    api_key: str,
-    prompt: str,
-    out_mp4: Path,
+def _make_2d_character_animation_clip(
+    bg_png: Path,
+    char_pngs: list[Path],
+    out_clip: Path,
     seg_dur: float,
-) -> bool:
-    if not api_url:
-        return False
-    payload = {
-        "prompt": prompt,
-        "duration": max(3, min(8, int(round(seg_dur)))),
-        "aspect_ratio": "9:16",
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "User-Agent": "ICflowBot/1.0",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    scene_idx: int,
+    eerie: bool = False,
+) -> None:
+    """
+    Builds a lively 2D character animation clip (15 fps, 720x1280) where each character layer
+    has distinct 2D cartoon motion (bounce, tilt/sway, position shift/reaction) over the background.
+    """
+    dur = max(5.0, round(seg_dur, 2))
+    fps = 15
+    total_frames = max(15, int(round(dur * fps)))
 
+    with Image.open(bg_png) as bg_im:
+        bg_base = bg_im.convert("RGB")
+
+    chars: list[Image.Image] = []
+    for cp in char_pngs[:3]:
+        if cp.exists():
+            chars.append(Image.open(cp).convert("RGBA"))
+
+    # If no separate character layers were provided, split bg_base into left/right subtle 2D cutouts
+    if not chars:
+        w, h = bg_base.size
+        c_left = _prepare_character_rgba(bg_png, out_clip.parent / f"_auto_c0_{scene_idx}.png", max_w=280, max_h=360)
+        chars.append(Image.open(c_left).convert("RGBA"))
+
+    # Anchor x-positions for 1, 2, or 3 characters in 720x1280 frame
+    num_c = len(chars)
+    if num_c == 1:
+        base_xs = [360]
+    elif num_c == 2:
+        base_xs = [215, 505]
+    else:
+        base_xs = [165, 360, 555]
+
+    base_y = 740  # lower-mid 9:16 stage leaving upper space for scene & lower space for subtitles
+
+    raw_rgb_path = out_clip.parent / f"_anim_raw_{scene_idx}.rgb"
     try:
-        req = urlrequest.Request(
-            api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urlrequest.urlopen(req, timeout=45) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read()
-        if not raw:
-            return False
-        if "video/" in ctype or raw[:4] == b"\x00\x00\x00\x18" or b"ftyp" in raw[:16]:
-            out_mp4.write_bytes(raw)
-            return True
-        parsed = json.loads(raw.decode("utf-8", errors="ignore"))
-        video_url = (
-            parsed.get("video_url")
-            or parsed.get("url")
-            or (parsed.get("data") or [{}])[0].get("url")
-        )
-        if video_url:
-            vreq = urlrequest.Request(video_url, headers={"User-Agent": "ICflowBot/1.0"})
-            with urlrequest.urlopen(vreq, timeout=45) as vresp:
-                out_mp4.write_bytes(vresp.read())
-            return out_mp4.exists() and out_mp4.stat().st_size > 1000
-    except Exception as e:
-        print(f"[AI VIDEO API TRY FAILED] url={api_url[:40]} err={type(e).__name__}: {e}", flush=True)
-    return False
+        with open(raw_rgb_path, "wb") as raw_f:
+            for f_i in range(total_frames):
+                t = f_i / float(fps)
 
+                # Subtle camera drift on background (768x1344 -> 720x1280)
+                bg_pan_x = int(round(24 * (0.5 + 0.5 * math.sin(t * 0.6 + scene_idx))))
+                bg_pan_y = int(round(32 * (0.5 + 0.5 * math.cos(t * 0.5 + scene_idx))))
+                frame = bg_base.crop((bg_pan_x, bg_pan_y, bg_pan_x + 720, bg_pan_y + 1280)).copy()
 
-def _make_motion_clip_from_image(img_path: Path, out_clip: Path, seg_dur: float, idx: int) -> None:
-    dur = max(1.5, round(seg_dur, 2))
-    t_expr = "(n/12.0)"
-    pan_x = (
-        f"min(iw-ow,max(0,(iw-ow)*(0.5+0.25*sin({t_expr}*0.7))))"
-        if idx % 2 == 0
-        else f"min(iw-ow,max(0,(iw-ow)*(0.5-0.25*cos({t_expr}*0.7))))"
-    )
-    pan_y = f"min(ih-oh,max(0,(ih-oh)*(0.5+0.15*cos({t_expr}*0.5))))"
-    vf_str = f"scale=900:1600,crop=720:1280:'{pan_x}':'{pan_y}',fps=12,format=yuv420p"
-    cmd = [
-        "ffmpeg", "-y",
-        "-threads", "1",
-        "-loop", "1", "-r", "12", "-t", f"{dur:.2f}", "-i", str(img_path),
-        "-vf", vf_str,
-        "-an",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-        "-threads", "1",
-        str(out_clip),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    if res.returncode != 0:
-        print(f"[MOTION CLIP STDERR] scene={idx}: {res.stderr[-400:]}", flush=True)
-        raise RuntimeError(f"motion clip failed ({res.returncode}): {res.stderr[-200:]}")
+                for c_idx, ch in enumerate(chars):
+                    phase = t * (4.2 + c_idx * 0.7) + (c_idx * 1.4) + (scene_idx * 0.9)
 
+                    # 2D animation motion per scene & character
+                    if scene_idx % 3 == 0:
+                        # Scene 0: lively cheerful bounce & gentle sway
+                        hop_y = -abs(math.sin(phase)) * 22.0
+                        sway_x = math.sin(phase * 0.65) * 14.0
+                        tilt_deg = math.sin(phase * 0.8) * 7.5
+                        scale_mul = 1.0 + 0.04 * math.sin(phase)
+                    elif scene_idx % 3 == 1:
+                        # Scene 1: energetic action / clash / expressive push & shake
+                        dir_sign = -1.0 if c_idx == 0 else (1.0 if c_idx == 1 else 0.5)
+                        hop_y = -abs(math.sin(phase * 1.35)) * 28.0
+                        sway_x = dir_sign * (18.0 + 16.0 * math.sin(phase * 1.5))
+                        tilt_deg = dir_sign * (10.0 * math.sin(phase * 1.4))
+                        scale_mul = 1.0 + 0.07 * abs(math.sin(phase * 1.2))
+                    else:
+                        # Scene 2: warm resolution / friendly wave & calm breathing
+                        hop_y = -abs(math.sin(phase * 0.85)) * 14.0
+                        sway_x = math.cos(phase * 0.55) * 10.0
+                        tilt_deg = math.cos(phase * 0.7) * 5.5
+                        scale_mul = 1.0 + 0.03 * math.cos(phase * 0.8)
 
-def get_audio_duration(audio_mp3: Path) -> float:
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "json",
-        str(audio_mp3),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    if res.returncode == 0:
-        data = json.loads(res.stdout or "{}")
-        dur = float(data.get("format", {}).get("duration") or 0.0)
-        if dur > 0:
-            return dur
-    return 10.0
+                    cw, ch_h = ch.size
+                    nw = max(24, int(round(cw * scale_mul)))
+                    nh = max(24, int(round(ch_h * scale_mul)))
+                    ch_scaled = ch.resize((nw, nh), Image.Resampling.BILINEAR)
+                    ch_rot = ch_scaled.rotate(tilt_deg, resample=Image.Resampling.BILINEAR, expand=True)
+
+                    cx = int(round(base_xs[c_idx] + sway_x - (ch_rot.width / 2.0)))
+                    cy = int(round(base_y + hop_y - (ch_rot.height / 2.0)))
+                    frame.paste(ch_rot, (cx, cy), ch_rot)
+
+                raw_f.write(frame.tobytes())
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-threads", "1",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "-s", "720x1280",
+            "-r", str(fps),
+            "-i", str(raw_rgb_path),
+            "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-pix_fmt", "yuv420p",
+            "-threads", "1",
+            str(out_clip),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if res.returncode != 0:
+            print(f"[2D ANIM STDERR] scene={scene_idx}: {res.stderr[-400:]}", flush=True)
+            raise RuntimeError(f"2d animation clip failed ({res.returncode}): {res.stderr[-200:]}")
+    finally:
+        for im in chars:
+            try:
+                im.close()
+            except Exception:
+                pass
+        raw_rgb_path.unlink(missing_ok=True)
+        auto_c = out_clip.parent / f"_auto_c0_{scene_idx}.png"
+        auto_c.unlink(missing_ok=True)
 
 
 def _wrap_pil_lines(
@@ -632,102 +641,77 @@ def _make_subtitle_card_png(chunk_text: str, font_path: Path, out_card_png: Path
     img.save(out_card_png)
 
 
-def render_short_mp4(
-    img_png: Path,
+def render_2d_story_mp4(
+    bg_source: Path | None,
+    char_sources: list[Path],
     audio_mp3: Path,
     out_mp4: Path,
     subtitle_text: str = "",
-    scene_paths: list[Path] | None = None,
     topic: str = "",
     eerie: bool = False,
+    min_video_duration: float = 20.0,
 ) -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     font_exists = FONT_PATH.exists()
-    print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
+    print(f"[2D RENDER] bg={bg_source} chars={len(char_sources)} font={font_exists}", flush=True)
 
-    scenes = [p for p in (scene_paths or []) if p.exists()]
-    if not scenes:
-        scenes = [img_png]
+    bg_norm = out_mp4.parent / "bg_norm.png"
+    if bg_source and bg_source.exists():
+        _normalize_bg_to_720x1280(bg_source, bg_norm, eerie=eerie)
+    elif char_sources and char_sources[0].exists():
+        _normalize_bg_to_720x1280(char_sources[0], bg_norm, eerie=eerie)
+    else:
+        _fallback_solid_image(bg_norm, eerie=eerie)
+        _normalize_bg_to_720x1280(bg_norm, bg_norm, eerie=eerie)
 
-    scene_count = 5
-    duration = get_audio_duration(audio_mp3)
+    char_rgba_paths: list[Path] = []
+    for idx, c_src in enumerate(char_sources[:3]):
+        if c_src.exists():
+            c_out = out_mp4.parent / f"char_rgba_{idx}.png"
+            _prepare_character_rgba(c_src, c_out, max_w=320, max_h=420)
+            char_rgba_paths.append(c_out)
+
+    scene_count = 3
+    audio_dur = get_audio_duration(audio_mp3)
+    duration = max(min_video_duration, audio_dur)
     scene_segments = _split_story_segments(subtitle_text or topic, parts_count=scene_count)
     sub_chunks = split_subtitle_chunks(subtitle_text, chunks=3) if subtitle_text else ["", "", ""]
 
     weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in scene_segments]
     total_weight = float(sum(weights))
-
     seg_durations: list[float] = []
     for i in range(scene_count):
-        seg_dur = max(1.5, duration * (weights[i] / total_weight))
+        seg_dur = max(6.0, duration * (weights[i] / total_weight))
         seg_durations.append(seg_dur)
     scale_factor = duration / max(0.1, sum(seg_durations))
-    seg_durations = [max(1.5, round(d * scale_factor, 2)) for d in seg_durations]
+    seg_durations = [max(6.0, round(d * scale_factor, 2)) for d in seg_durations]
+    total_clip_dur = round(sum(seg_durations), 2)
 
     sub_weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in sub_chunks]
     sub_total = float(sum(sub_weights))
     windows: list[tuple[float, float]] = []
     sub_cursor = 0.0
     for i in range(3):
-        sd = duration * (sub_weights[i] / sub_total)
+        sd = total_clip_dur * (sub_weights[i] / sub_total)
         st = round(sub_cursor, 2)
         sub_cursor += sd
-        et = round(duration if i == 2 else sub_cursor, 2)
+        et = round(total_clip_dur if i == 2 else sub_cursor, 2)
         windows.append((st, et))
 
-    prompts = _build_scene_prompts(
-        topic=topic,
-        narration=subtitle_text or topic,
-        eerie=eerie,
-        scene_count=scene_count,
-    )
-    providers = _pick_rotating_provider_order(_get_video_providers())
-    selected_provider: tuple[int, str, str] | None = None
-
-    created_files: list[Path] = []
+    created_files: list[Path] = [bg_norm] + char_rgba_paths
     clip_paths: list[Path] = []
 
     for i in range(scene_count):
-        s_img = scenes[i % len(scenes)]
         clip_path = out_mp4.parent / f"clip_{i}.mp4"
         created_files.append(clip_path)
-        got_api_clip = False
-
-        if providers:
-            if selected_provider is None:
-                for p_idx, p_url, p_key in providers:
-                    if _try_download_video_clip_from_provider(p_url, p_key, prompts[i], clip_path, seg_durations[i]):
-                        selected_provider = (p_idx, p_url, p_key)
-                        got_api_clip = True
-                        print(f"[VIDEO PROVIDER LOCKED] idx={p_idx} url={p_url[:40]}", flush=True)
-                        break
-            else:
-                p_idx, p_url, p_key = selected_provider
-                got_api_clip = _try_download_video_clip_from_provider(
-                    p_url, p_key, prompts[i], clip_path, seg_durations[i]
-                )
-
-        if got_api_clip:
-            print(f"[AI VIDEO CLIP SUCCESS] scene={i}", flush=True)
-            norm_clip = out_mp4.parent / f"norm_clip_{i}.mp4"
-            created_files.append(norm_clip)
-            norm_cmd = [
-                "ffmpeg", "-y",
-                "-threads", "1",
-                "-i", str(clip_path),
-                "-t", f"{seg_durations[i]:.2f}",
-                "-vf", "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=12,format=yuv420p",
-                "-an",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
-                "-threads", "1",
-                str(norm_clip),
-            ]
-            res_n = subprocess.run(norm_cmd, capture_output=True, text=True, timeout=90)
-            if res_n.returncode == 0 and norm_clip.exists():
-                clip_paths.append(norm_clip)
-                continue
-
-        _make_motion_clip_from_image(s_img, clip_path, seg_durations[i], i)
+        _make_2d_character_animation_clip(
+            bg_png=bg_norm,
+            char_pngs=char_rgba_paths,
+            out_clip=clip_path,
+            seg_dur=seg_durations[i],
+            scene_idx=i,
+            eerie=eerie,
+        )
         clip_paths.append(clip_path)
 
     concat_list_path = out_mp4.parent / "clips.txt"
@@ -762,28 +746,32 @@ def render_short_mp4(
             _make_subtitle_card_png(chunk, FONT_PATH, card_path)
             created_files.append(card_path)
 
-            inputs.extend(["-loop", "1", "-r", "12", "-i", str(card_path)])
+            inputs.extend(["-loop", "1", "-r", "15", "-i", str(card_path)])
             card_in_idx = 2 + idx
             st, et = windows[idx]
             next_label = f"[subv{idx}]"
             filter_lines.append(
-                f"{prev_label}[{card_in_idx}:v]overlay=x=(W-w)/2:y=H*0.66:"
+                f"{prev_label}[{card_in_idx}:v]overlay=x=(W-w)/2:y=H*0.72:"
                 f"enable='between(t,{st},{et})'{next_label}"
             )
             prev_label = next_label
 
+    pad_dur = max(0.0, round(total_clip_dur - audio_dur, 2))
+    audio_filter = f"[1:a]apad=pad_dur={pad_dur}[aout]" if pad_dur > 0.1 else "[1:a]anull[aout]"
+
     if filter_lines:
+        full_filter = ";".join(filter_lines + [audio_filter])
         cmd = [
             "ffmpeg", "-y",
             "-threads", "1",
             *inputs,
-            "-filter_complex", ";".join(filter_lines),
+            "-filter_complex", full_filter,
             "-map", prev_label,
-            "-map", "1:a",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+            "-map", "[aout]",
+            "-t", f"{total_clip_dur:.2f}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
             "-threads", "1",
             "-c:a", "aac", "-b:a", "96k",
-            "-shortest",
             str(out_mp4),
         ]
     else:
@@ -791,11 +779,12 @@ def render_short_mp4(
             "ffmpeg", "-y",
             "-threads", "1",
             *inputs,
+            "-filter_complex", audio_filter,
             "-map", "0:v",
-            "-map", "1:a",
+            "-map", "[aout]",
+            "-t", f"{total_clip_dur:.2f}",
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "96k",
-            "-shortest",
             str(out_mp4),
         ]
 
@@ -823,57 +812,6 @@ def _cleanup_job_dir(job_dir: Path, extra_files: list[Path] | None = None) -> No
             pass
 
 
-def _cleanup_expired_image_jobs(max_age_sec: float = 7200.0) -> None:
-    now_ts = time.time()
-    expired = [
-        jid for jid, item in _PENDING_IMAGE_JOBS.items()
-        if (now_ts - float(item.get("created_ts") or 0.0)) > max_age_sec
-    ]
-    for jid in expired:
-        item = _PENDING_IMAGE_JOBS.pop(jid, None) or {}
-        jdir = item.get("job_dir")
-        if isinstance(jdir, Path):
-            _cleanup_job_dir(jdir)
-
-
-def _image_confirm_keyboard(img_job_id: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Confirm & Make Video", callback_data=f"imggo:{img_job_id}"),
-            InlineKeyboardButton("🔄 Regenerate Images", callback_data=f"imgre:{img_job_id}"),
-        ],
-        [
-            InlineKeyboardButton("❌ Cancel", callback_data=f"imgno:{img_job_id}"),
-        ],
-    ])
-
-
-async def _send_image_preview(
-    chat_id: int,
-    img_job_id: str,
-    topic: str,
-    scene_paths: list[Path],
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    valid_scenes = [p for p in scene_paths if p.exists()]
-    if not valid_scenes:
-        await context.bot.send_message(chat_id=chat_id, text="❌ Scene ပုံများ ထုတ်မရပါ။")
-        return
-
-    caption = (
-        f"🖼️ *Scene Images Preview* (`{topic}` — {len(valid_scenes)} scenes)\n"
-        "ပထမပုံကို နမူနာပြထားပါတယ်။ ဒီပုံတွေနဲ့ ဗီဒီယို ဆက်ဖန်တီးမလားရှင်?"
-    )
-    with open(valid_scenes[0], "rb") as photo:
-        await context.bot.send_photo(
-            chat_id=chat_id,
-            photo=photo,
-            caption=caption,
-            reply_markup=_image_confirm_keyboard(img_job_id),
-            parse_mode="Markdown",
-        )
-
-
 def _load_pending_stories() -> dict:
     if not PENDING_STORIES_FILE.exists():
         return {}
@@ -892,22 +830,29 @@ def _save_pending_stories(data: dict) -> None:
         print(f"[STORY STORE ERROR] {e}", flush=True)
 
 
+def _get_user_layers(user_id: int) -> dict:
+    return _USER_LAYER_SETS.setdefault(user_id, {"bg": "", "chars": []})
+
+
 def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboardMarkup]:
     script = entry.get("script") or {}
     topic = entry.get("topic") or ""
-    has_ref = bool(entry.get("ref_photo_path"))
-    ref_line = "🖼️ *Reference Photo:* Attached\n\n" if has_ref else ""
+    bg_p = str(entry.get("bg_path") or "")
+    c_list = list(entry.get("char_paths") or [])
+    layer_info = (
+        f"🎨 *Layers:* BG={'✅' if bg_p else 'Auto'} | Chars={len(c_list)} (max 3)\n\n"
+    )
     text = (
         f"📝 *Story Draft* (`{topic}`)\n\n"
-        f"{ref_line}"
+        f"{layer_info}"
         f"*Title:* {script.get('title', '')}\n\n"
         f"*Narration:*\n{script.get('narration', '')}\n\n"
         f"*Caption:* {script.get('caption', '')}\n\n"
-        "ဒီ story ပုံစံနဲ့ Scene ပုံတွေ အရင်ထုတ်ကြည့်မလားရှင်?"
+        "ဒီ 2D story draft နဲ့ ဗီဒီယို တန်းထုတ်မလားရှင်?"
     )
     kb = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ Confirm & Make Images", callback_data=f"storygo:{story_id}"),
+            InlineKeyboardButton("✅ Confirm & Make 2D Video", callback_data=f"storygo:{story_id}"),
             InlineKeyboardButton("🔄 Regenerate", callback_data=f"storyre:{story_id}"),
         ],
         [
@@ -921,7 +866,8 @@ def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboa
 async def _create_story_draft_entry(
     user_id: int,
     topic: str,
-    ref_photo_path: str | None = None,
+    bg_path: str = "",
+    char_paths: list[str] | None = None,
 ) -> tuple[str, dict]:
     script = await build_short_script(topic)
     story_id = uuid.uuid4().hex[:10]
@@ -932,7 +878,8 @@ async def _create_story_draft_entry(
         "user_id": user_id,
         "topic": topic,
         "script": script,
-        "ref_photo_path": ref_photo_path or "",
+        "bg_path": bg_path,
+        "char_paths": list(char_paths or [])[:3],
         "created_ts": now_ts,
     }
     store[story_id] = entry
@@ -940,27 +887,24 @@ async def _create_story_draft_entry(
     return story_id, entry
 
 
-async def _prepare_voice_and_images_for_confirm(
+async def _render_and_send_2d_video(
     chat_id: int,
     user_id: int,
     message_id: int,
     topic: str,
     script: dict,
     context: ContextTypes.DEFAULT_TYPE,
-    ref_photo_path: str = "",
+    bg_path_str: str = "",
+    char_paths_str: list[str] | None = None,
 ) -> None:
-    _cleanup_expired_image_jobs()
-    print(f"[JOB IMAGE PREP] topic={topic!r} ref={bool(ref_photo_path)}", flush=True)
+    job_id = f"2d_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
+    job_dir = WORK_DIR / job_id
+    mp3_path = job_dir / "voice.mp3"
+    mp4_path = job_dir / "out.mp4"
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
-        text="⏳ အသံနဲ့ Scene ပုံ (၅ ပုံ) ဖန်တီးနေပါတယ်...",
+        text="🎬 2D Cartoon Layer Animation (20s+) ဖန်တီးနေပါတယ်...",
     )
-
-    img_job_id = f"img_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
-    job_dir = WORK_DIR / img_job_id
-    mp3_path = job_dir / "voice.mp3"
-    scene_paths: list[Path] = []
-    ref_path_obj = Path(ref_photo_path) if ref_photo_path else None
 
     try:
         narration = sanitize_burmese_text(script.get("narration", ""))
@@ -968,90 +912,22 @@ async def _prepare_voice_and_images_for_confirm(
         caption = sanitize_burmese_text(script.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
         is_eerie = _is_eerie_topic(topic)
 
-        print("[STEP 1] Generating voice...", flush=True)
-        await make_voice(narration, mp3_path, eerie=is_eerie)
-        print("[STEP 2] Generating 5 scene images...", flush=True)
-        scene_paths = await asyncio.to_thread(
-            make_scene_images,
-            job_dir,
-            is_eerie,
-            topic,
-            narration,
-            5,
-            ref_path_obj,
-        )
+        await make_voice(narration, mp3_path, eerie=is_eerie, target_min_sec=20.0)
+        bg_p = Path(bg_path_str) if bg_path_str else None
+        c_ps = [Path(p) for p in (char_paths_str or []) if p]
 
-        _PENDING_IMAGE_JOBS[img_job_id] = {
-            "user_id": user_id,
-            "chat_id": chat_id,
-            "topic": topic,
-            "title": title,
-            "narration": narration,
-            "caption": caption,
-            "is_eerie": is_eerie,
-            "ref_photo_path": ref_photo_path,
-            "job_dir": job_dir,
-            "mp3_path": mp3_path,
-            "scene_paths": scene_paths,
-            "created_ts": time.time(),
-        }
-
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-
-        await _send_image_preview(
-            chat_id=chat_id,
-            img_job_id=img_job_id,
-            topic=topic,
-            scene_paths=scene_paths,
-            context=context,
-        )
-    except Exception as e:
-        print(f"[IMAGE PREP ERROR] {type(e).__name__}: {e}", flush=True)
-        _cleanup_job_dir(job_dir, [mp3_path] + scene_paths)
-        try:
-            await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
-        except Exception:
-            pass
-
-
-async def _render_and_send_confirmed_video(
-    img_job_id: str,
-    context: ContextTypes.DEFAULT_TYPE,
-) -> None:
-    item = _PENDING_IMAGE_JOBS.pop(img_job_id, None)
-    if not item:
-        return
-
-    chat_id = int(item["chat_id"])
-    topic = str(item.get("topic") or "")
-    title = str(item.get("title") or f"{topic} | Short")
-    narration = str(item.get("narration") or "")
-    caption = str(item.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
-    is_eerie = bool(item.get("is_eerie"))
-    job_dir: Path = item["job_dir"]
-    mp3_path: Path = item["mp3_path"]
-    scene_paths: list[Path] = list(item.get("scene_paths") or [])
-    mp4_path = job_dir / "out.mp4"
-    img_path = scene_paths[0] if scene_paths else (job_dir / "bg.png")
-
-    print(f"[JOB VIDEO RENDER START] job={img_job_id} topic={topic!r}", flush=True)
-    status_msg = await context.bot.send_message(chat_id=chat_id, text="🎬 Confirm ပုံတွေနဲ့ ဗီဒီယို render လုပ်နေပါတယ်...")
-
-    try:
         await asyncio.to_thread(
-            render_short_mp4,
-            img_path,
+            render_2d_story_mp4,
+            bg_p,
+            c_ps,
             mp3_path,
             mp4_path,
             narration,
-            scene_paths,
             topic,
             is_eerie,
+            20.0,
         )
-        print("[STEP 3] Sending video...", flush=True)
+
         with open(mp4_path, "rb") as vid:
             await context.bot.send_video(
                 chat_id=chat_id,
@@ -1062,56 +938,142 @@ async def _render_and_send_confirmed_video(
             await status_msg.delete()
         except Exception:
             pass
-        print("[JOB DONE]", flush=True)
     except Exception as e:
-        print(f"[JOB ERROR] {type(e).__name__}: {e}", flush=True)
+        print(f"[2D JOB ERROR] {type(e).__name__}: {e}", flush=True)
         try:
             await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
         except Exception:
             pass
     finally:
-        _cleanup_job_dir(job_dir, [mp3_path, img_path, mp4_path] + scene_paths)
+        _cleanup_job_dir(job_dir, [mp3_path, mp4_path])
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "Topic စာသား သို့မဟုတ် ပုံ + Topic (Caption) ပို့လိုက်ပါ (ဥပမာ - ခြောက်ခြားစရာည၊ စကားထာတစ်ပုဒ်)။ "
-            "Story draft → Scene Image Confirm → Video အဆင့်ဆင့် ဖန်တီးပေးပါမယ်။"
+            "2D Layer Animation Bot မှ ကြိုဆိုပါတယ်!\n"
+            "• `/bg` — နောက်ခံပုံ တင်ရန်\n"
+            "• `/char` — ဇာတ်ကောင်ပုံ (၁~၃ ကောင်) တင်ရန်\n"
+            "• `/clearlayers` — သိမ်းထားတဲ့ ပုံများ ရှင်းရန်\n"
+            "• Topic စာသား (သို့မဟုတ် Photo + Caption) ပို့ပြီး 20s+ 2D ဗီဒီယို ထုတ်နိုင်ပါတယ်။"
         )
 
 
+async def bg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        _PHOTO_UPLOAD_MODE[update.effective_user.id] = "bg"
+        await update.message.reply_text("🖼️ နောက်ခံပုံ (Background) တစ်ပုံ ပို့ပေးပါ။")
+
+
+async def char_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        uid = update.effective_user.id
+        _PHOTO_UPLOAD_MODE[uid] = "char"
+        cur_c = len(_get_user_layers(uid).get("chars") or [])
+        await update.message.reply_text(
+            f"🎭 ဇာတ်ကောင်ပုံ ပို့ပေးပါ (လက်ရှိ {cur_c}/3 ကောင် သိမ်းထားသည်)။ "
+            "ဇာတ်ကောင် ၂/၃ ကောင်အတွက် တစ်ပုံချင်း ဆက်ပို့နိုင်ပြီး ပြီးရင် Topic စာသား ပို့လိုက်ပါ။"
+        )
+
+
+async def clear_layers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        uid = update.effective_user.id
+        _PHOTO_UPLOAD_MODE.pop(uid, None)
+        layers = _USER_LAYER_SETS.pop(uid, None) or {}
+        if layers.get("bg"):
+            Path(layers["bg"]).unlink(missing_ok=True)
+        for cp in (layers.get("chars") or []):
+            Path(cp).unlink(missing_ok=True)
+        await update.message.reply_text("🧹 သိမ်းထားတဲ့ Background နဲ့ Character ပုံများကို ရှင်းလင်းလိုက်ပါပြီ။")
+
+
 async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.message.document and update.effective_user:
+        doc = update.message.document
+        fname = (doc.file_name or "").lower()
+        if fname.endswith(".png"):
+            uid = update.effective_user.id
+            mode = _PHOTO_UPLOAD_MODE.get(uid) or "char"
+            LAYERS_DIR.mkdir(parents=True, exist_ok=True)
+            tg_file = await doc.get_file()
+            layers = _get_user_layers(uid)
+            if mode == "bg":
+                p = LAYERS_DIR / f"bg_{uid}_{uuid.uuid4().hex[:6]}.png"
+                await tg_file.download_to_drive(custom_path=str(p))
+                layers["bg"] = str(p)
+                _PHOTO_UPLOAD_MODE.pop(uid, None)
+                await update.message.reply_text("✅ Transparent/PNG Background ပုံ သိမ်းပြီးပါပြီ။")
+                return
+            if len(layers["chars"]) >= 3:
+                await update.message.reply_text("⚠️ ဇာတ်ကောင် ၃ ကောင် ပြည့်ပြီးပါပြီ။ `/clearlayers` နဲ့ အသစ်စနိုင်ပါတယ်။")
+                return
+            p = LAYERS_DIR / f"char_{uid}_{len(layers['chars'])}_{uuid.uuid4().hex[:6]}.png"
+            await tg_file.download_to_drive(custom_path=str(p))
+            layers["chars"].append(str(p))
+            await update.message.reply_text(
+                f"✅ Character #{len(layers['chars'])} (PNG) သိမ်းပြီးပါပြီ။ နောက်ထပ် ဇာတ်ကောင်ပို့နိုင်သလို Topic စာသားလည်း ပို့နိုင်ပါတယ်။"
+            )
+            return
+
     handled = await handle_py_file_upload(update, context)
     if not handled and update.message:
-        await update.message.reply_text("လောလောဆယ် topic စာသား၊ ပုံ + caption သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+        await update.message.reply_text("Topic စာသား၊ ပုံ (Photo/PNG) သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
 
 
 async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.photo or not update.effective_user:
         return
     user_id = update.effective_user.id
-    raw_caption = (update.message.caption or "").strip()
-    topic = sanitize_burmese_text(raw_caption) or "ပုံထဲက ဇာတ်လမ်း"
-
-    REF_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
-    ref_path = REF_PHOTOS_DIR / f"ref_{user_id}_{uuid.uuid4().hex[:8]}.jpg"
+    mode = _PHOTO_UPLOAD_MODE.get(user_id)
     photo_obj = update.message.photo[-1]
     tg_file = await photo_obj.get_file()
+
+    if mode == "bg":
+        LAYERS_DIR.mkdir(parents=True, exist_ok=True)
+        p = LAYERS_DIR / f"bg_{user_id}_{uuid.uuid4().hex[:6]}.jpg"
+        await tg_file.download_to_drive(custom_path=str(p))
+        _get_user_layers(user_id)["bg"] = str(p)
+        _PHOTO_UPLOAD_MODE.pop(user_id, None)
+        await update.message.reply_text("✅ နောက်ခံပုံ (Background) သိမ်းပြီးပါပြီ။ အခု `/char` နဲ့ ဇာတ်ကောင်ပုံ ပို့နိုင်ပါတယ်။")
+        return
+
+    if mode == "char":
+        layers = _get_user_layers(user_id)
+        if len(layers["chars"]) >= 3:
+            await update.message.reply_text("⚠️ ဇာတ်ကောင် ၃ ကောင် အများဆုံး သိမ်းပြီးပါပြီ။ Topic စာသား ပို့ပြီး စမ်းကြည့်ပါ။")
+            return
+        LAYERS_DIR.mkdir(parents=True, exist_ok=True)
+        p = LAYERS_DIR / f"char_{user_id}_{len(layers['chars'])}_{uuid.uuid4().hex[:6]}.jpg"
+        await tg_file.download_to_drive(custom_path=str(p))
+        layers["chars"].append(str(p))
+        await update.message.reply_text(
+            f"✅ ဇာတ်ကောင် #{len(layers['chars'])} သိမ်းပြီးပါပြီ။ နောက်တစ်ကောင် ဆက်ပို့နိုင်သလို Topic စာသားလည်း ပို့နိုင်ပါတယ်။"
+        )
+        return
+
+    # Default photo message: treat as reference/background photo + optional caption topic
+    raw_caption = (update.message.caption or "").strip()
+    topic = sanitize_burmese_text(raw_caption) or "ပုံထဲက ဇာတ်လမ်း"
+    REF_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+    ref_path = REF_PHOTOS_DIR / f"ref_{user_id}_{uuid.uuid4().hex[:8]}.jpg"
     await tg_file.download_to_drive(custom_path=str(ref_path))
 
-    wait_msg = await update.message.reply_text("🖼️ ပုံနဲ့ Topic အတွက် Story draft စဉ်းစားနေပါတယ်...")
+    layers = _get_user_layers(user_id)
+    bg_p = layers.get("bg") or str(ref_path)
+    c_ps = list(layers.get("chars") or [])
+
+    wait_msg = await update.message.reply_text("🖼️ ပုံနဲ့ Topic အတွက် 2D Story draft စဉ်းစားနေပါတယ်...")
     story_id, entry = await _create_story_draft_entry(
         user_id=user_id,
         topic=topic,
-        ref_photo_path=str(ref_path),
+        bg_path=bg_p,
+        char_paths=c_ps,
     )
-
     try:
         await wait_msg.delete()
     except Exception:
         pass
-
     preview_txt, kb = _format_story_preview(story_id, entry)
     await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
 
@@ -1135,15 +1097,20 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
             return
 
+    _PHOTO_UPLOAD_MODE.pop(user_id, None)
+    layers = _get_user_layers(user_id)
     topic = sanitize_burmese_text(raw_text)
-    wait_msg = await update.message.reply_text("✍️ Story draft စဉ်းစားနေပါတယ်...")
-    story_id, entry = await _create_story_draft_entry(user_id=user_id, topic=topic)
-
+    wait_msg = await update.message.reply_text("✍️ 2D Story draft စဉ်းစားနေပါတယ်...")
+    story_id, entry = await _create_story_draft_entry(
+        user_id=user_id,
+        topic=topic,
+        bg_path=str(layers.get("bg") or ""),
+        char_paths=list(layers.get("chars") or []),
+    )
     try:
         await wait_msg.delete()
     except Exception:
         pass
-
     preview_txt, kb = _format_story_preview(story_id, entry)
     await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
 
@@ -1171,13 +1138,9 @@ async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text("ဒီ Story draft က သက်တမ်းကုန်သွားပါပြီ။ Topic အသစ် ပြန်ပို့ပေးပါ။")
         return
 
-    ref_photo_str = str(entry.get("ref_photo_path") or "")
-
     if action == "storyno":
         store.pop(story_id, None)
         _save_pending_stories(store)
-        if ref_photo_str:
-            Path(ref_photo_str).unlink(missing_ok=True)
         await query.message.reply_text("❌ Story draft ကို ပယ်ဖျက်လိုက်ပါပြီ။")
         return
 
@@ -1206,93 +1169,16 @@ async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if action == "storygo":
         store.pop(story_id, None)
         _save_pending_stories(store)
-        await _prepare_voice_and_images_for_confirm(
+        await _render_and_send_2d_video(
             chat_id=query.message.chat_id,
             user_id=query.from_user.id,
             message_id=query.message.message_id,
             topic=entry.get("topic") or "",
             script=entry.get("script") or {},
             context=context,
-            ref_photo_path=ref_photo_str,
+            bg_path_str=str(entry.get("bg_path") or ""),
+            char_paths_str=list(entry.get("char_paths") or []),
         )
-
-
-async def handle_image_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query or not query.from_user or not query.message:
-        return
-    await query.answer()
-
-    data = query.data or ""
-    if ":" not in data:
-        return
-    action, img_job_id = data.split(":", 1)
-
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-
-    item = _PENDING_IMAGE_JOBS.get(img_job_id)
-    if not item:
-        await query.message.reply_text("ဒီ Scene images draft က သက်တမ်းကုန်သွားပါပြီ။ Topic အသစ် ပြန်ပို့ပေးပါ။")
-        return
-
-    ref_photo_str = str(item.get("ref_photo_path") or "")
-
-    if action == "imgno":
-        _PENDING_IMAGE_JOBS.pop(img_job_id, None)
-        job_dir: Path = item["job_dir"]
-        _cleanup_job_dir(job_dir, [item.get("mp3_path")] + list(item.get("scene_paths") or []))
-        if ref_photo_str:
-            Path(ref_photo_str).unlink(missing_ok=True)
-        await query.message.reply_text("❌ Scene images ကို ပယ်ဖျက်လိုက်ပါပြီ။")
-        return
-
-    if action == "imgre":
-        regen_msg = await query.message.reply_text("🔄 Scene ပုံ (၅ ပုံ) အသစ် ပြန်ထုတ်နေပါတယ်...")
-        job_dir: Path = item["job_dir"]
-        old_scenes: list[Path] = list(item.get("scene_paths") or [])
-        for p in old_scenes:
-            if p.exists():
-                p.unlink(missing_ok=True)
-        ref_path_obj = Path(ref_photo_str) if ref_photo_str else None
-        try:
-            new_scenes = await asyncio.to_thread(
-                make_scene_images,
-                job_dir,
-                bool(item.get("is_eerie")),
-                str(item.get("topic") or ""),
-                str(item.get("narration") or ""),
-                5,
-                ref_path_obj,
-            )
-            item["scene_paths"] = new_scenes
-            item["created_ts"] = time.time()
-            _PENDING_IMAGE_JOBS[img_job_id] = item
-            try:
-                await regen_msg.delete()
-            except Exception:
-                pass
-            await _send_image_preview(
-                chat_id=query.message.chat_id,
-                img_job_id=img_job_id,
-                topic=str(item.get("topic") or ""),
-                scene_paths=new_scenes,
-                context=context,
-            )
-        except Exception as e:
-            print(f"[IMAGE REGEN ERROR] {type(e).__name__}: {e}", flush=True)
-            try:
-                await regen_msg.edit_text(f"❌ ပုံပြန်ထုတ်ရာတွင် Error ဖြစ်ပါတယ်: {str(e)[:150]}")
-            except Exception:
-                pass
-        return
-
-    if action == "imggo":
-        await _render_and_send_confirmed_video(img_job_id=img_job_id, context=context)
-        if ref_photo_str:
-            Path(ref_photo_str).unlink(missing_ok=True)
 
 
 async def _post_init(application) -> None:
@@ -1322,12 +1208,14 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("bg", bg_cmd))
+    app.add_handler(CommandHandler("char", char_cmd))
+    app.add_handler(CommandHandler("clearlayers", clear_layers_cmd))
     app.add_handler(CommandHandler("patch", handle_patch_command))
     app.add_handler(CommandHandler("getfile", getfile_command))
     app.add_handler(CallbackQueryHandler(handle_patch_callback, pattern=r"^patch(ok|no):"))
     app.add_handler(CallbackQueryHandler(handle_getfile_callback, pattern=r"^getfile:"))
     app.add_handler(CallbackQueryHandler(handle_story_callback, pattern=r"^story(go|re|ed|no):"))
-    app.add_handler(CallbackQueryHandler(handle_image_callback, pattern=r"^img(go|re|no):"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document_upload))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
