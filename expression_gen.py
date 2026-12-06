@@ -17,30 +17,80 @@ EXPR_GEN_API_URL = os.getenv("EXPR_GEN_API_URL", "").strip()
 EXPR_GEN_API_KEY = os.getenv("EXPR_GEN_API_KEY", "").strip() or os.getenv("POLLINATIONS_API_KEY", "").strip()
 
 
+def _color_dist(c1: tuple[int, int, int], c2: tuple[int, int, int]) -> float:
+    return ((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2) ** 0.5
+
+
 def prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 290, max_h: int = 360) -> Path:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgba = im.convert("RGBA")
         alpha = rgba.getchannel("A")
         extrema = alpha.getextrema()
-        has_alpha = extrema[0] < 250
+        has_alpha = extrema[0] < 245
 
         if not has_alpha:
             rgb = rgba.convert("RGB")
             w0, h0 = rgb.size
             px = rgb.load()
-            corners = [px[0, 0], px[w0 - 1, 0], px[0, h0 - 1], px[w0 - 1, h0 - 1]]
-            bg_rgb = max(corners, key=lambda c: corners.count(c))
+
+            # Sample border pixels to detect background color (white, black, or solid border)
+            border_samples: list[tuple[int, int, int]] = []
+            for x in range(0, w0, max(1, w0 // 24)):
+                border_samples.append(px[x, 0])
+                border_samples.append(px[x, h0 - 1])
+            for y in range(0, h0, max(1, h0 // 24)):
+                border_samples.append(px[0, y])
+                border_samples.append(px[w0 - 1, y])
+
+            bg_rgb = max(set(border_samples), key=border_samples.count) if border_samples else (255, 255, 255)
             stat = ImageStat.Stat(rgb)
-            if sum(bg_rgb) > 650 or max(stat.stddev) < 48:
-                bg_img = Image.new("RGB", rgb.size, bg_rgb)
-                diff = ImageChops.difference(rgb, bg_img).convert("L")
-                mask = diff.point(lambda p: 0 if p < 30 else (255 if p > 62 else int((p - 30) * 255 / 32)))
-                seed_mask = mask.copy()
-                for sx, sy in [(0, 0), (w0 - 1, 0), (0, h0 - 1), (w0 - 1, h0 - 1)]:
-                    ImageDraw.floodfill(seed_mask, (sx, sy), 128, thresh=12)
-                final_alpha = seed_mask.point(lambda p: 0 if p == 128 else 255)
-                rgba.putalpha(final_alpha)
+            if max(stat.stddev) > 12:
+                # Build alpha mask where pixels similar to border background become transparent
+                mask_l = Image.new("L", (w0, h0), 255)
+                m_px = mask_l.load()
+                tol = 42.0
+                for y in range(h0):
+                    for x in range(w0):
+                        dist = _color_dist(px[x, y], bg_rgb)
+                        if dist < tol:
+                            m_px[x, y] = 0
+                        elif dist < tol + 28.0:
+                            m_px[x, y] = int(((dist - tol) / 28.0) * 255)
+
+                # Floodfill from borders on an inverted/bg mask so interior colors stay safe
+                bg_seed_mask = Image.new("L", (w0, h0), 0)
+                s_px = bg_seed_mask.load()
+                for y in range(h0):
+                    for x in range(w0):
+                        if _color_dist(px[x, y], bg_rgb) < tol + 10.0:
+                            s_px[x, y] = 255
+
+                flood = bg_seed_mask.copy()
+                for sx in (0, w0 - 1):
+                    for sy in range(0, h0, max(1, h0 // 16)):
+                        if flood.getpixel((sx, sy)) == 255:
+                            ImageDraw.floodfill(flood, (sx, sy), 128, thresh=15)
+                for sy in (0, h0 - 1):
+                    for sx in range(0, w0, max(1, w0 // 16)):
+                        if flood.getpixel((sx, sy)) == 255:
+                            ImageDraw.floodfill(flood, (sx, sy), 128, thresh=15)
+
+                f_px = flood.load()
+                out_a = Image.new("L", (w0, h0), 255)
+                oa_px = out_a.load()
+                for y in range(h0):
+                    for x in range(w0):
+                        if f_px[x, y] == 128:
+                            dist = _color_dist(px[x, y], bg_rgb)
+                            if dist < tol:
+                                oa_px[x, y] = 0
+                            else:
+                                oa_px[x, y] = min(255, max(0, int(((dist - tol) / 28.0) * 255)))
+                        else:
+                            oa_px[x, y] = max(out_a.getpixel((x, y)), mask_l.getpixel((x, y)))
+
+                rgba.putalpha(out_a)
 
         bbox = rgba.getchannel("A").getbbox()
         if bbox:
@@ -58,24 +108,32 @@ def prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 290, max_
 
 
 def _apply_expression_visual_treatment(base_rgba: Image.Image, expression: str) -> Image.Image:
+    """
+    Applies expression styling strictly on non-transparent character pixels.
+    """
     out = base_rgba.copy()
     w, h = out.size
+    orig_alpha = out.getchannel("A")
 
     if expression == "angry":
-        tint = Image.new("RGBA", (w, h), (220, 45, 35, 42))
-        out = Image.alpha_composite(out, tint)
+        overlay = Image.new("RGBA", (w, h), (225, 40, 30, 65))
+        overlay.putalpha(ImageChops.multiply(orig_alpha, Image.new("L", (w, h), 65)))
+        out = Image.alpha_composite(out, overlay)
     elif expression == "crying_sad":
-        tint = Image.new("RGBA", (w, h), (55, 110, 195, 45))
-        out = Image.alpha_composite(out, tint)
+        overlay = Image.new("RGBA", (w, h), (60, 120, 210, 60))
+        overlay.putalpha(ImageChops.multiply(orig_alpha, Image.new("L", (w, h), 60)))
+        out = Image.alpha_composite(out, overlay)
         tdraw = ImageDraw.Draw(out)
-        tear_y = int(h * 0.42)
-        for tx in (int(w * 0.36), int(w * 0.62)):
-            tdraw.ellipse([tx - 5, tear_y, tx + 5, tear_y + 16], fill=(120, 205, 255, 220))
-            tdraw.ellipse([tx - 4, tear_y + 18, tx + 4, tear_y + 28], fill=(120, 205, 255, 185))
+        tear_y = int(h * 0.36)
+        for tx in (int(w * 0.38), int(w * 0.62)):
+            tdraw.ellipse([tx - 4, tear_y, tx + 4, tear_y + 14], fill=(135, 215, 255, 235))
+            tdraw.ellipse([tx - 3, tear_y + 16, tx + 3, tear_y + 24], fill=(135, 215, 255, 195))
     elif expression == "reconcile":
-        tint = Image.new("RGBA", (w, h), (255, 195, 75, 35))
-        out = Image.alpha_composite(out, tint)
+        overlay = Image.new("RGBA", (w, h), (255, 200, 75, 50))
+        overlay.putalpha(ImageChops.multiply(orig_alpha, Image.new("L", (w, h), 50)))
+        out = Image.alpha_composite(out, overlay)
 
+    out.putalpha(orig_alpha)
     return out
 
 
@@ -85,7 +143,7 @@ def _call_external_expression_api(expression: str, story_hint: str, out_png: Pat
 
     prompt = (
         f"2D cartoon character illustration, expression={expression}, "
-        f"keep exact same character design and colors, clean white or transparent background, "
+        f"keep exact same character design and colors, plain white background, "
         f"story context: {story_hint[:100]}"
     )
     payload = {
