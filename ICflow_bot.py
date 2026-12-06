@@ -11,7 +11,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib import request as urlrequest
 from urllib.error import URLError, HTTPError
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 import edge_tts
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import Conflict
@@ -59,8 +59,8 @@ LAYERS_DIR = Path("/tmp/icflow_layers")
 
 _PENDING_EDITS: dict[int, str] = {}
 _PENDING_IMAGE_JOBS: dict[str, dict] = {}
-_PHOTO_UPLOAD_MODE: dict[int, str] = {}  # "bg" or "char"
-_USER_LAYER_SETS: dict[int, dict] = {}  # user_id -> {"bg": str, "chars": list[str]}
+_PHOTO_UPLOAD_MODE: dict[int, str] = {}  # "bg", "char", "scene1", "scene2", or "scene3"
+_USER_LAYER_SETS: dict[int, dict] = {}  # user_id -> {"bg": str, "chars": list[str], "scenes": {int: str}}
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -368,7 +368,7 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
 
 
 def _fit_aspect_9_16(rgb: Image.Image, target_w: int = 720, target_h: int = 1280, bg_color=(18, 28, 46)) -> Image.Image:
-    """Fits image inside 9:16 (720x1280) without stretching or distorting aspect ratio."""
+    """Fits image inside 9:16 (720x1280) without stretching or distorting original aspect ratio."""
     w, h = rgb.size
     scale = min(target_w / max(1, w), target_h / max(1, h))
     nw = max(1, int(round(w * scale)))
@@ -383,7 +383,6 @@ def _normalize_bg_to_720x1280(src_path: Path, out_png: Path, eerie: bool = False
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgb = im.convert("RGB")
-        # Fit aspect ratio cleanly inside 720x1280 without stretching
         bg_col = (18, 10, 28) if eerie else (20, 54, 93)
         fitted = _fit_aspect_9_16(rgb, 720, 1280, bg_color=bg_col)
         if eerie:
@@ -397,7 +396,6 @@ def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 300, max
     Prepares a character layer as RGBA PNG while preserving original aspect ratio.
     Uses fast floodfill/channel mask instead of slow Python pixel loops.
     """
-    from PIL import ImageChops, ImageStat
     out_png.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src_path) as im:
         rgba = im.convert("RGBA")
@@ -410,15 +408,12 @@ def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 300, max
             w0, h0 = rgb.size
             px = rgb.load()
             corners = [px[0, 0], px[w0 - 1, 0], px[0, h0 - 1], px[w0 - 1, h0 - 1]]
-            # Pick most common corner color
             bg_rgb = max(corners, key=lambda c: corners.count(c))
-            # Check if corners are bright/near-white or uniform background
             stat = ImageStat.Stat(rgb)
             if sum(bg_rgb) > 660 or max(stat.stddev) < 45:
                 bg_img = Image.new("RGB", rgb.size, bg_rgb)
                 diff = ImageChops.difference(rgb, bg_img).convert("L")
                 mask = diff.point(lambda p: 0 if p < 28 else (255 if p > 55 else int((p - 28) * 255 / 27)))
-                # Floodfill from borders to remove outer background safely
                 seed_mask = mask.copy()
                 ImageDraw.floodfill(seed_mask, (0, 0), 128, thresh=10)
                 ImageDraw.floodfill(seed_mask, (w0 - 1, 0), 128, thresh=10)
@@ -430,7 +425,6 @@ def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 300, max
         bbox = rgba.getchannel("A").getbbox()
         if bbox:
             cropped = rgba.crop(bbox)
-            # Only keep crop if it has meaningful content
             if cropped.width >= 20 and cropped.height >= 20:
                 rgba = cropped
 
@@ -442,6 +436,7 @@ def _prepare_character_rgba(src_path: Path, out_png: Path, max_w: int = 300, max
         resized.save(out_png, format="PNG")
     return out_png
 
+
 def _make_2d_character_animation_clip(
     bg_png: Path,
     char_pngs: list[Path],
@@ -451,7 +446,7 @@ def _make_2d_character_animation_clip(
     eerie: bool = False,
 ) -> None:
     """
-    Builds a lively 2D character animation clip (15 fps, 720x1280) where each character layer
+    Builds a lively 2D character animation clip (12 fps, 720x1280) where each character layer
     has distinct 2D cartoon motion (bounce, tilt/sway, position shift/reaction) over the background.
     """
     dur = max(5.0, round(seg_dur, 2))
@@ -540,8 +535,6 @@ def _make_2d_character_animation_clip(
             except Exception:
                 pass
         raw_rgb_path.unlink(missing_ok=True)
-        auto_c = out_clip.parent / f"_auto_c0_{scene_idx}.png"
-        auto_c.unlink(missing_ok=True)
 
 
 def _wrap_pil_lines(
@@ -630,9 +623,10 @@ def _make_subtitle_card_png(chunk_text: str, font_path: Path, out_card_png: Path
     img.save(out_card_png)
 
 
-def render_2d_story_mp4(
+def _render_scene_aware_2d_mp4(
     bg_source: Path | None,
     char_sources: list[Path],
+    scene_overrides: dict[int, Path],
     audio_mp3: Path,
     out_mp4: Path,
     subtitle_text: str = "",
@@ -642,22 +636,25 @@ def render_2d_story_mp4(
 ) -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     font_exists = FONT_PATH.exists()
-    print(f"[2D RENDER] bg={bg_source} chars={len(char_sources)} font={font_exists}", flush=True)
+    print(
+        f"[2D SCENE RENDER] bg={bg_source} chars={len(char_sources)} scene_overrides={sorted(scene_overrides.keys())}",
+        flush=True,
+    )
 
-    bg_norm = out_mp4.parent / "bg_norm.png"
+    fallback_bg = out_mp4.parent / "bg_norm.png"
     if bg_source and bg_source.exists():
-        _normalize_bg_to_720x1280(bg_source, bg_norm, eerie=eerie)
+        _normalize_bg_to_720x1280(bg_source, fallback_bg, eerie=eerie)
     elif char_sources and char_sources[0].exists():
-        _normalize_bg_to_720x1280(char_sources[0], bg_norm, eerie=eerie)
+        _normalize_bg_to_720x1280(char_sources[0], fallback_bg, eerie=eerie)
     else:
-        _fallback_solid_image(bg_norm, eerie=eerie)
-        _normalize_bg_to_720x1280(bg_norm, bg_norm, eerie=eerie)
+        _fallback_solid_image(fallback_bg, eerie=eerie)
+        _normalize_bg_to_720x1280(fallback_bg, fallback_bg, eerie=eerie)
 
     char_rgba_paths: list[Path] = []
     for idx, c_src in enumerate(char_sources[:3]):
         if c_src.exists():
             c_out = out_mp4.parent / f"char_rgba_{idx}.png"
-            _prepare_character_rgba(c_src, c_out, max_w=320, max_h=420)
+            _prepare_character_rgba(c_src, c_out, max_w=300, max_h=380)
             char_rgba_paths.append(c_out)
 
     scene_count = 3
@@ -687,20 +684,34 @@ def render_2d_story_mp4(
         et = round(total_clip_dur if i == 2 else sub_cursor, 2)
         windows.append((st, et))
 
-    created_files: list[Path] = [bg_norm] + char_rgba_paths
+    created_files: list[Path] = [fallback_bg] + char_rgba_paths
     clip_paths: list[Path] = []
 
     for i in range(scene_count):
         clip_path = out_mp4.parent / f"clip_{i}.mp4"
         created_files.append(clip_path)
-        _make_2d_character_animation_clip(
-            bg_png=bg_norm,
-            char_pngs=char_rgba_paths,
-            out_clip=clip_path,
-            seg_dur=seg_durations[i],
-            scene_idx=i,
-            eerie=eerie,
-        )
+        s_img = scene_overrides.get(i)
+        if s_img and s_img.exists():
+            s_bg = out_mp4.parent / f"scene_bg_{i}.png"
+            _normalize_bg_to_720x1280(s_img, s_bg, eerie=eerie)
+            created_files.append(s_bg)
+            _make_2d_character_animation_clip(
+                bg_png=s_bg,
+                char_pngs=char_rgba_paths,
+                out_clip=clip_path,
+                seg_dur=seg_durations[i],
+                scene_idx=i,
+                eerie=eerie,
+            )
+        else:
+            _make_2d_character_animation_clip(
+                bg_png=fallback_bg,
+                char_pngs=char_rgba_paths,
+                out_clip=clip_path,
+                seg_dur=seg_durations[i],
+                scene_idx=i,
+                eerie=eerie,
+            )
         clip_paths.append(clip_path)
 
     concat_list_path = out_mp4.parent / "clips.txt"
@@ -735,7 +746,7 @@ def render_2d_story_mp4(
             _make_subtitle_card_png(chunk, FONT_PATH, card_path)
             created_files.append(card_path)
 
-            inputs.extend(["-loop", "1", "-r", "15", "-i", str(card_path)])
+            inputs.extend(["-loop", "1", "-r", "12", "-i", str(card_path)])
             card_in_idx = 2 + idx
             st, et = windows[idx]
             next_label = f"[subv{idx}]"
@@ -758,7 +769,7 @@ def render_2d_story_mp4(
             "-map", prev_label,
             "-map", "[aout]",
             "-t", f"{total_clip_dur:.2f}",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "29",
             "-threads", "1",
             "-c:a", "aac", "-b:a", "96k",
             str(out_mp4),
@@ -820,7 +831,10 @@ def _save_pending_stories(data: dict) -> None:
 
 
 def _get_user_layers(user_id: int) -> dict:
-    return _USER_LAYER_SETS.setdefault(user_id, {"bg": "", "chars": []})
+    entry = _USER_LAYER_SETS.setdefault(user_id, {"bg": "", "chars": [], "scenes": {}})
+    if "scenes" not in entry or not isinstance(entry["scenes"], dict):
+        entry["scenes"] = {}
+    return entry
 
 
 def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboardMarkup]:
@@ -828,8 +842,9 @@ def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboa
     topic = entry.get("topic") or ""
     bg_p = str(entry.get("bg_path") or "")
     c_list = list(entry.get("char_paths") or [])
+    s_map = dict(entry.get("scene_paths_map") or {})
     layer_info = (
-        f"🎨 *Layers:* BG={'✅' if bg_p else 'Auto'} | Chars={len(c_list)} (max 3)\n\n"
+        f"🎨 *Layers:* BG={'✅' if bg_p else 'Auto'} | Chars={len(c_list)} (max 3) | Scenes={len(s_map)}/3\n\n"
     )
     text = (
         f"📝 *Story Draft* (`{topic}`)\n\n"
@@ -857,6 +872,7 @@ async def _create_story_draft_entry(
     topic: str,
     bg_path: str = "",
     char_paths: list[str] | None = None,
+    scene_paths_map: dict[int, str] | None = None,
 ) -> tuple[str, dict]:
     script = await build_short_script(topic)
     story_id = uuid.uuid4().hex[:10]
@@ -869,6 +885,7 @@ async def _create_story_draft_entry(
         "script": script,
         "bg_path": bg_path,
         "char_paths": list(char_paths or [])[:3],
+        "scene_paths_map": dict(scene_paths_map or {}),
         "created_ts": now_ts,
     }
     store[story_id] = entry
@@ -885,6 +902,7 @@ async def _render_and_send_2d_video(
     context: ContextTypes.DEFAULT_TYPE,
     bg_path_str: str = "",
     char_paths_str: list[str] | None = None,
+    scene_paths_map: dict[int, str] | None = None,
 ) -> None:
     job_id = f"2d_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
     job_dir = WORK_DIR / job_id
@@ -892,7 +910,7 @@ async def _render_and_send_2d_video(
     mp4_path = job_dir / "out.mp4"
     status_msg = await context.bot.send_message(
         chat_id=chat_id,
-        text="🎬 2D Cartoon Layer Animation (20s+) ဖန်တီးနေပါတယ်...",
+        text="🎬 2D Scene Animation (20s+) ဖန်တီးနေပါတယ်...",
     )
 
     try:
@@ -904,11 +922,18 @@ async def _render_and_send_2d_video(
         await make_voice(narration, mp3_path, eerie=is_eerie, target_min_sec=20.0)
         bg_p = Path(bg_path_str) if bg_path_str else None
         c_ps = [Path(p) for p in (char_paths_str or []) if p]
+        s_map: dict[int, Path] = {}
+        for k, v in (scene_paths_map or {}).items():
+            try:
+                s_map[int(k)] = Path(v)
+            except Exception:
+                pass
 
         await asyncio.to_thread(
-            render_2d_story_mp4,
+            _render_scene_aware_2d_mp4,
             bg_p,
             c_ps,
+            s_map,
             mp3_path,
             mp4_path,
             narration,
@@ -937,15 +962,70 @@ async def _render_and_send_2d_video(
         _cleanup_job_dir(job_dir, [mp3_path, mp4_path])
 
 
+def _layer_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎬 Scene 1", callback_data="lcmd:scene1"),
+            InlineKeyboardButton("⚡ Scene 2", callback_data="lcmd:scene2"),
+            InlineKeyboardButton("💛 Scene 3", callback_data="lcmd:scene3"),
+        ],
+        [
+            InlineKeyboardButton("🖼️ BG", callback_data="lcmd:bg"),
+            InlineKeyboardButton("🎭 Char", callback_data="lcmd:char"),
+            InlineKeyboardButton("🧹 Clear", callback_data="lcmd:clear"),
+        ],
+    ])
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "2D Layer Animation Bot မှ ကြိုဆိုပါတယ်!\n"
-            "• `/bg` — နောက်ခံပုံ တင်ရန်\n"
-            "• `/char` — ဇာတ်ကောင်ပုံ (၁~၃ ကောင်) တင်ရန်\n"
-            "• `/clearlayers` — သိမ်းထားတဲ့ ပုံများ ရှင်းရန်\n"
-            "• Topic စာသား (သို့မဟုတ် Photo + Caption) ပို့ပြီး 20s+ 2D ဗီဒီယို ထုတ်နိုင်ပါတယ်။"
+            "2D Scene Animation Bot မှ ကြိုဆိုပါတယ်!\n"
+            "• `/scene1`, `/scene2`, `/scene3` — Scene ၁ / ၂ / ၃ ပုံများ ခွဲတင်ရန်\n"
+            "• `/bg`, `/char`, `/clearscenes` — နောက်ခံ/ဇာတ်ကောင်/ရှင်းရန်\n"
+            "ပုံတင်ပြီးရင် Story/Topic စာသား ပို့လိုက်ပါ။",
+            reply_markup=_layer_menu_keyboard(),
         )
+
+
+async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message:
+        await update.message.reply_text(
+            "Scene & Layer ခလုတ်များ:",
+            reply_markup=_layer_menu_keyboard(),
+        )
+
+
+async def scene1_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        _PHOTO_UPLOAD_MODE[update.effective_user.id] = "scene1"
+        await update.message.reply_text("🎬 **Scene 1** (အစ / ပျော်ရွှင်) အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+
+
+async def scene2_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        _PHOTO_UPLOAD_MODE[update.effective_user.id] = "scene2"
+        await update.message.reply_text("⚡ **Scene 2** (အလယ် / ရန်ဖြစ်-ဒေါသ) အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+
+
+async def scene3_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        _PHOTO_UPLOAD_MODE[update.effective_user.id] = "scene3"
+        await update.message.reply_text("💛 **Scene 3** (အဆုံး / နာကျင်-ပြန်တည့်) အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+
+
+async def clear_scenes_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message and update.effective_user:
+        uid = update.effective_user.id
+        _PHOTO_UPLOAD_MODE.pop(uid, None)
+        layers = _USER_LAYER_SETS.pop(uid, None) or {}
+        if layers.get("bg"):
+            Path(layers["bg"]).unlink(missing_ok=True)
+        for cp in (layers.get("chars") or []):
+            Path(cp).unlink(missing_ok=True)
+        for sp in (layers.get("scenes") or {}).values():
+            Path(sp).unlink(missing_ok=True)
+        await update.message.reply_text("🧹 သိမ်းထားတဲ့ Scene 1/2/3 နဲ့ Layer ပုံများကို ရှင်းလင်းလိုက်ပါပြီ။")
 
 
 async def bg_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -966,15 +1046,45 @@ async def char_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def clear_layers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.message and update.effective_user:
-        uid = update.effective_user.id
+    await clear_scenes_cmd(update, context)
+
+
+async def handle_layer_cmd_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.message:
+        return
+    await query.answer()
+    uid = query.from_user.id
+    action = (query.data or "").split(":", 1)[-1]
+
+    if action == "scene1":
+        _PHOTO_UPLOAD_MODE[uid] = "scene1"
+        await query.message.reply_text("🎬 **Scene 1** အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+    elif action == "scene2":
+        _PHOTO_UPLOAD_MODE[uid] = "scene2"
+        await query.message.reply_text("⚡ **Scene 2** အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+    elif action == "scene3":
+        _PHOTO_UPLOAD_MODE[uid] = "scene3"
+        await query.message.reply_text("💛 **Scene 3** အတွက် ပုံတစ်ပုံ ပို့ပေးပါ။", parse_mode="Markdown")
+    elif action == "bg":
+        _PHOTO_UPLOAD_MODE[uid] = "bg"
+        await query.message.reply_text("🖼️ နောက်ခံပုံ (Background) တစ်ပုံ ပို့ပေးပါ။")
+    elif action == "char":
+        _PHOTO_UPLOAD_MODE[uid] = "char"
+        cur_c = len(_get_user_layers(uid).get("chars") or [])
+        await query.message.reply_text(
+            f"🎭 ဇာတ်ကောင်ပုံ ပို့ပေးပါ (လက်ရှိ {cur_c}/3 ကောင် သိမ်းထားသည်)။"
+        )
+    elif action == "clear":
         _PHOTO_UPLOAD_MODE.pop(uid, None)
         layers = _USER_LAYER_SETS.pop(uid, None) or {}
         if layers.get("bg"):
             Path(layers["bg"]).unlink(missing_ok=True)
         for cp in (layers.get("chars") or []):
             Path(cp).unlink(missing_ok=True)
-        await update.message.reply_text("🧹 သိမ်းထားတဲ့ Background နဲ့ Character ပုံများကို ရှင်းလင်းလိုက်ပါပြီ။")
+        for sp in (layers.get("scenes") or {}).values():
+            Path(sp).unlink(missing_ok=True)
+        await query.message.reply_text("🧹 သိမ်းထားတဲ့ Scene 1/2/3 နဲ့ Layer ပုံများကို ရှင်းလင်းလိုက်ပါပြီ။")
 
 
 async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -987,6 +1097,14 @@ async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
             LAYERS_DIR.mkdir(parents=True, exist_ok=True)
             tg_file = await doc.get_file()
             layers = _get_user_layers(uid)
+            if mode in ("scene1", "scene2", "scene3"):
+                s_idx = int(mode[-1]) - 1
+                p = LAYERS_DIR / f"scene{s_idx + 1}_{uid}_{uuid.uuid4().hex[:6]}.png"
+                await tg_file.download_to_drive(custom_path=str(p))
+                layers["scenes"][s_idx] = str(p)
+                _PHOTO_UPLOAD_MODE.pop(uid, None)
+                await update.message.reply_text(f"✅ **Scene {s_idx + 1}** (PNG) သိမ်းပြီးပါပြီ။", parse_mode="Markdown")
+                return
             if mode == "bg":
                 p = LAYERS_DIR / f"bg_{uid}_{uuid.uuid4().hex[:6]}.png"
                 await tg_file.download_to_drive(custom_path=str(p))
@@ -995,7 +1113,7 @@ async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 await update.message.reply_text("✅ Transparent/PNG Background ပုံ သိမ်းပြီးပါပြီ။")
                 return
             if len(layers["chars"]) >= 3:
-                await update.message.reply_text("⚠️ ဇာတ်ကောင် ၃ ကောင် ပြည့်ပြီးပါပြီ။ `/clearlayers` နဲ့ အသစ်စနိုင်ပါတယ်။")
+                await update.message.reply_text("⚠️ ဇာတ်ကောင် ၃ ကောင် ပြည့်ပြီးပါပြီ။ `/clearscenes` နဲ့ အသစ်စနိုင်ပါတယ်။")
                 return
             p = LAYERS_DIR / f"char_{uid}_{len(layers['chars'])}_{uuid.uuid4().hex[:6]}.png"
             await tg_file.download_to_drive(custom_path=str(p))
@@ -1018,13 +1136,23 @@ async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     photo_obj = update.message.photo[-1]
     tg_file = await photo_obj.get_file()
 
+    if mode in ("scene1", "scene2", "scene3"):
+        s_idx = int(mode[-1]) - 1
+        LAYERS_DIR.mkdir(parents=True, exist_ok=True)
+        p = LAYERS_DIR / f"scene{s_idx + 1}_{user_id}_{uuid.uuid4().hex[:6]}.jpg"
+        await tg_file.download_to_drive(custom_path=str(p))
+        _get_user_layers(user_id)["scenes"][s_idx] = str(p)
+        _PHOTO_UPLOAD_MODE.pop(user_id, None)
+        await update.message.reply_text(f"✅ **Scene {s_idx + 1}** ပုံ သိမ်းပြီးပါပြီ။", parse_mode="Markdown")
+        return
+
     if mode == "bg":
         LAYERS_DIR.mkdir(parents=True, exist_ok=True)
         p = LAYERS_DIR / f"bg_{user_id}_{uuid.uuid4().hex[:6]}.jpg"
         await tg_file.download_to_drive(custom_path=str(p))
         _get_user_layers(user_id)["bg"] = str(p)
         _PHOTO_UPLOAD_MODE.pop(user_id, None)
-        await update.message.reply_text("✅ နောက်ခံပုံ (Background) သိမ်းပြီးပါပြီ။ အခု `/char` နဲ့ ဇာတ်ကောင်ပုံ ပို့နိုင်ပါတယ်။")
+        await update.message.reply_text("✅ နောက်ခံပုံ (Background) သိမ်းပြီးပါပြီ။")
         return
 
     if mode == "char":
@@ -1041,7 +1169,6 @@ async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return
 
-    # Default photo message: treat as reference/background photo + optional caption topic
     raw_caption = (update.message.caption or "").strip()
     topic = sanitize_burmese_text(raw_caption) or "ပုံထဲက ဇာတ်လမ်း"
     REF_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1051,6 +1178,7 @@ async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     layers = _get_user_layers(user_id)
     bg_p = layers.get("bg") or str(ref_path)
     c_ps = list(layers.get("chars") or [])
+    s_map = dict(layers.get("scenes") or {})
 
     wait_msg = await update.message.reply_text("🖼️ ပုံနဲ့ Topic အတွက် 2D Story draft စဉ်းစားနေပါတယ်...")
     story_id, entry = await _create_story_draft_entry(
@@ -1058,6 +1186,7 @@ async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         topic=topic,
         bg_path=bg_p,
         char_paths=c_ps,
+        scene_paths_map=s_map,
     )
     try:
         await wait_msg.delete()
@@ -1095,6 +1224,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         topic=topic,
         bg_path=str(layers.get("bg") or ""),
         char_paths=list(layers.get("chars") or []),
+        scene_paths_map=dict(layers.get("scenes") or {}),
     )
     try:
         await wait_msg.delete()
@@ -1167,6 +1297,7 @@ async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TY
             context=context,
             bg_path_str=str(entry.get("bg_path") or ""),
             char_paths_str=list(entry.get("char_paths") or []),
+            scene_paths_map=dict(entry.get("scene_paths_map") or {}),
         )
 
 
@@ -1197,11 +1328,17 @@ def main() -> None:
         .build()
     )
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("menu", menu_cmd))
+    app.add_handler(CommandHandler("scene1", scene1_cmd))
+    app.add_handler(CommandHandler("scene2", scene2_cmd))
+    app.add_handler(CommandHandler("scene3", scene3_cmd))
+    app.add_handler(CommandHandler("clearscenes", clear_scenes_cmd))
     app.add_handler(CommandHandler("bg", bg_cmd))
     app.add_handler(CommandHandler("char", char_cmd))
     app.add_handler(CommandHandler("clearlayers", clear_layers_cmd))
     app.add_handler(CommandHandler("patch", handle_patch_command))
     app.add_handler(CommandHandler("getfile", getfile_command))
+    app.add_handler(CallbackQueryHandler(handle_layer_cmd_callback, pattern=r"^lcmd:(scene1|scene2|scene3|bg|char|clear)$"))
     app.add_handler(CallbackQueryHandler(handle_patch_callback, pattern=r"^patch(ok|no):"))
     app.add_handler(CallbackQueryHandler(handle_getfile_callback, pattern=r"^getfile:"))
     app.add_handler(CallbackQueryHandler(handle_story_callback, pattern=r"^story(go|re|ed|no):"))
