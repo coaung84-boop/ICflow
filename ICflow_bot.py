@@ -53,7 +53,9 @@ WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
 PENDING_STORIES_FILE = Path("/tmp/icflow_pending_stories.json")
 VIDEO_ROTATION_FILE = Path("/tmp/icflow_video_rotation.json")
+REF_PHOTOS_DIR = Path("/tmp/icflow_ref_photos")
 _PENDING_EDITS: dict[int, str] = {}
+_PENDING_IMAGE_JOBS: dict[str, dict] = {}
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -339,6 +341,21 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _normalize_image_to_720x1280(src_path: Path, out_png: Path) -> None:
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_path) as im:
+        rgb = im.convert("RGB")
+        # Fit inside 720x1280 and pad cleanly without stretching
+        w, h = rgb.size
+        scale = min(720.0 / max(1, w), 1280.0 / max(1, h))
+        nw = max(1, int(round(w * scale)))
+        nh = max(1, int(round(h * scale)))
+        resized = rgb.resize((nw, nh))
+        canvas = Image.new("RGB", (720, 1280), (15, 23, 42))
+        canvas.paste(resized, ((720 - nw) // 2, (1280 - nh) // 2))
+        canvas.save(out_png, format="PNG")
+
+
 def _download_pollinations_scene(prompt: str, out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     encoded_prompt = urlrequest.quote(prompt)
@@ -354,8 +371,7 @@ def _download_pollinations_scene(prompt: str, out_png: Path, eerie: bool = False
         if not img_bytes:
             raise RuntimeError("Empty image response")
         out_png.write_bytes(img_bytes)
-        with Image.open(out_png) as im:
-            im.convert("RGB").resize((720, 1280)).save(out_png, format="PNG")
+        _normalize_image_to_720x1280(out_png, out_png)
         print(f"[AI VISUAL SUCCESS] file={out_png.name}", flush=True)
     except Exception as e:
         print(f"[AI VISUAL FALLBACK] file={out_png.name} err={type(e).__name__}: {e}", flush=True)
@@ -368,12 +384,21 @@ def make_scene_images(
     topic: str = "",
     narration: str = "",
     scene_count: int = 5,
+    ref_photo_path: Path | None = None,
 ) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     prompts = _build_scene_prompts(topic=topic, narration=narration, eerie=eerie, scene_count=scene_count)
     paths: list[Path] = []
     for i, pr in enumerate(prompts):
         p = out_dir / f"scene_{i}.png"
+        if i == 0 and ref_photo_path and ref_photo_path.exists():
+            try:
+                _normalize_image_to_720x1280(ref_photo_path, p)
+                print(f"[REF PHOTO USED] file={p.name}", flush=True)
+                paths.append(p)
+                continue
+            except Exception as e:
+                print(f"[REF PHOTO FALLBACK] err={type(e).__name__}: {e}", flush=True)
         _download_pollinations_scene(pr, p, eerie=eerie)
         paths.append(p)
     return paths
@@ -784,6 +809,71 @@ def render_short_mp4(
             f.unlink(missing_ok=True)
 
 
+def _cleanup_job_dir(job_dir: Path, extra_files: list[Path] | None = None) -> None:
+    for p in (extra_files or []):
+        if p and p.exists():
+            p.unlink(missing_ok=True)
+    if job_dir.exists():
+        for child in job_dir.iterdir():
+            if child.exists():
+                child.unlink(missing_ok=True)
+        try:
+            job_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _cleanup_expired_image_jobs(max_age_sec: float = 7200.0) -> None:
+    now_ts = time.time()
+    expired = [
+        jid for jid, item in _PENDING_IMAGE_JOBS.items()
+        if (now_ts - float(item.get("created_ts") or 0.0)) > max_age_sec
+    ]
+    for jid in expired:
+        item = _PENDING_IMAGE_JOBS.pop(jid, None) or {}
+        jdir = item.get("job_dir")
+        if isinstance(jdir, Path):
+            _cleanup_job_dir(jdir)
+
+
+def _image_confirm_keyboard(img_job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Confirm & Make Video", callback_data=f"imggo:{img_job_id}"),
+            InlineKeyboardButton("🔄 Regenerate Images", callback_data=f"imgre:{img_job_id}"),
+        ],
+        [
+            InlineKeyboardButton("❌ Cancel", callback_data=f"imgno:{img_job_id}"),
+        ],
+    ])
+
+
+async def _send_image_preview(
+    chat_id: int,
+    img_job_id: str,
+    topic: str,
+    scene_paths: list[Path],
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    valid_scenes = [p for p in scene_paths if p.exists()]
+    if not valid_scenes:
+        await context.bot.send_message(chat_id=chat_id, text="❌ Scene ပုံများ ထုတ်မရပါ။")
+        return
+
+    caption = (
+        f"🖼️ *Scene Images Preview* (`{topic}` — {len(valid_scenes)} scenes)\n"
+        "ပထမပုံကို နမူနာပြထားပါတယ်။ ဒီပုံတွေနဲ့ ဗီဒီယို ဆက်ဖန်တီးမလားရှင်?"
+    )
+    with open(valid_scenes[0], "rb") as photo:
+        await context.bot.send_photo(
+            chat_id=chat_id,
+            photo=photo,
+            caption=caption,
+            reply_markup=_image_confirm_keyboard(img_job_id),
+            parse_mode="Markdown",
+        )
+
+
 def _load_pending_stories() -> dict:
     if not PENDING_STORIES_FILE.exists():
         return {}
@@ -805,16 +895,19 @@ def _save_pending_stories(data: dict) -> None:
 def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboardMarkup]:
     script = entry.get("script") or {}
     topic = entry.get("topic") or ""
+    has_ref = bool(entry.get("ref_photo_path"))
+    ref_line = "🖼️ *Reference Photo:* Attached\n\n" if has_ref else ""
     text = (
         f"📝 *Story Draft* (`{topic}`)\n\n"
+        f"{ref_line}"
         f"*Title:* {script.get('title', '')}\n\n"
         f"*Narration:*\n{script.get('narration', '')}\n\n"
         f"*Caption:* {script.get('caption', '')}\n\n"
-        "ဒီ story ပုံစံနဲ့ ဗီဒီယို ဖန်တီးမလားရှင်?"
+        "ဒီ story ပုံစံနဲ့ Scene ပုံတွေ အရင်ထုတ်ကြည့်မလားရှင်?"
     )
     kb = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("✅ Confirm & Make Video", callback_data=f"storygo:{story_id}"),
+            InlineKeyboardButton("✅ Confirm & Make Images", callback_data=f"storygo:{story_id}"),
             InlineKeyboardButton("🔄 Regenerate", callback_data=f"storyre:{story_id}"),
         ],
         [
@@ -825,33 +918,59 @@ def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboa
     return text, kb
 
 
-async def _render_and_send_confirmed_story(
+async def _create_story_draft_entry(
+    user_id: int,
+    topic: str,
+    ref_photo_path: str | None = None,
+) -> tuple[str, dict]:
+    script = await build_short_script(topic)
+    story_id = uuid.uuid4().hex[:10]
+    store = _load_pending_stories()
+    now_ts = time.time()
+    store = {k: v for k, v in store.items() if (now_ts - float(v.get("created_ts") or 0)) < 7200}
+    entry = {
+        "user_id": user_id,
+        "topic": topic,
+        "script": script,
+        "ref_photo_path": ref_photo_path or "",
+        "created_ts": now_ts,
+    }
+    store[story_id] = entry
+    _save_pending_stories(store)
+    return story_id, entry
+
+
+async def _prepare_voice_and_images_for_confirm(
     chat_id: int,
     user_id: int,
     message_id: int,
     topic: str,
     script: dict,
     context: ContextTypes.DEFAULT_TYPE,
+    ref_photo_path: str = "",
 ) -> None:
-    print(f"[JOB START] topic={topic!r}", flush=True)
-    status_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ ဗီဒီယို ဖန်တီးနေပါတယ်...")
+    _cleanup_expired_image_jobs()
+    print(f"[JOB IMAGE PREP] topic={topic!r} ref={bool(ref_photo_path)}", flush=True)
+    status_msg = await context.bot.send_message(
+        chat_id=chat_id,
+        text="⏳ အသံနဲ့ Scene ပုံ (၅ ပုံ) ဖန်တီးနေပါတယ်...",
+    )
 
-    job_id = f"short_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
-    job_dir = WORK_DIR / job_id
+    img_job_id = f"img_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
+    job_dir = WORK_DIR / img_job_id
     mp3_path = job_dir / "voice.mp3"
-    img_path = job_dir / "bg.png"
-    mp4_path = job_dir / "out.mp4"
     scene_paths: list[Path] = []
+    ref_path_obj = Path(ref_photo_path) if ref_photo_path else None
 
     try:
         narration = sanitize_burmese_text(script.get("narration", ""))
         title = sanitize_burmese_text(script.get("title") or f"{topic} | Short")
         caption = sanitize_burmese_text(script.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
-
         is_eerie = _is_eerie_topic(topic)
+
         print("[STEP 1] Generating voice...", flush=True)
         await make_voice(narration, mp3_path, eerie=is_eerie)
-        print("[STEP 2] Generating scene visuals & rendering mp4...", flush=True)
+        print("[STEP 2] Generating 5 scene images...", flush=True)
         scene_paths = await asyncio.to_thread(
             make_scene_images,
             job_dir,
@@ -859,9 +978,69 @@ async def _render_and_send_confirmed_story(
             topic,
             narration,
             5,
+            ref_path_obj,
         )
-        if scene_paths:
-            img_path = scene_paths[0]
+
+        _PENDING_IMAGE_JOBS[img_job_id] = {
+            "user_id": user_id,
+            "chat_id": chat_id,
+            "topic": topic,
+            "title": title,
+            "narration": narration,
+            "caption": caption,
+            "is_eerie": is_eerie,
+            "ref_photo_path": ref_photo_path,
+            "job_dir": job_dir,
+            "mp3_path": mp3_path,
+            "scene_paths": scene_paths,
+            "created_ts": time.time(),
+        }
+
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        await _send_image_preview(
+            chat_id=chat_id,
+            img_job_id=img_job_id,
+            topic=topic,
+            scene_paths=scene_paths,
+            context=context,
+        )
+    except Exception as e:
+        print(f"[IMAGE PREP ERROR] {type(e).__name__}: {e}", flush=True)
+        _cleanup_job_dir(job_dir, [mp3_path] + scene_paths)
+        try:
+            await status_msg.edit_text(f"❌ Error ဖြစ်သွားပါတယ်: {type(e).__name__}: {str(e)[:150]}")
+        except Exception:
+            pass
+
+
+async def _render_and_send_confirmed_video(
+    img_job_id: str,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    item = _PENDING_IMAGE_JOBS.pop(img_job_id, None)
+    if not item:
+        return
+
+    chat_id = int(item["chat_id"])
+    topic = str(item.get("topic") or "")
+    title = str(item.get("title") or f"{topic} | Short")
+    narration = str(item.get("narration") or "")
+    caption = str(item.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
+    is_eerie = bool(item.get("is_eerie"))
+    job_dir: Path = item["job_dir"]
+    mp3_path: Path = item["mp3_path"]
+    scene_paths: list[Path] = list(item.get("scene_paths") or [])
+    mp4_path = job_dir / "out.mp4"
+    img_path = scene_paths[0] if scene_paths else (job_dir / "bg.png")
+
+    print(f"[JOB VIDEO RENDER START] job={img_job_id} topic={topic!r}", flush=True)
+    status_msg = await context.bot.send_message(chat_id=chat_id, text="🎬 Confirm ပုံတွေနဲ့ ဗီဒီယို render လုပ်နေပါတယ်...")
+
+    try:
         await asyncio.to_thread(
             render_short_mp4,
             img_path,
@@ -891,28 +1070,50 @@ async def _render_and_send_confirmed_story(
         except Exception:
             pass
     finally:
-        for p in ([mp3_path, img_path, mp4_path] + scene_paths):
-            if p.exists():
-                p.unlink(missing_ok=True)
-        if job_dir.exists():
-            try:
-                job_dir.rmdir()
-            except OSError:
-                pass
+        _cleanup_job_dir(job_dir, [mp3_path, img_path, mp4_path] + scene_paths)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - ခြောက်ခြားစရာည၊ စကားထာတစ်ပုဒ်)။ "
-            "Story draft အရင်ပြပေးပြီး Confirm လုပ်မှ ဗီဒီယို ဖန်တီးပေးပါမယ်။"
+            "Topic စာသား သို့မဟုတ် ပုံ + Topic (Caption) ပို့လိုက်ပါ (ဥပမာ - ခြောက်ခြားစရာည၊ စကားထာတစ်ပုဒ်)။ "
+            "Story draft → Scene Image Confirm → Video အဆင့်ဆင့် ဖန်တီးပေးပါမယ်။"
         )
 
 
 async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     handled = await handle_py_file_upload(update, context)
     if not handled and update.message:
-        await update.message.reply_text("လောလောဆယ် topic စာသား သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+        await update.message.reply_text("လောလောဆယ် topic စာသား၊ ပုံ + caption သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+
+
+async def on_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.photo or not update.effective_user:
+        return
+    user_id = update.effective_user.id
+    raw_caption = (update.message.caption or "").strip()
+    topic = sanitize_burmese_text(raw_caption) or "ပုံထဲက ဇာတ်လမ်း"
+
+    REF_PHOTOS_DIR.mkdir(parents=True, exist_ok=True)
+    ref_path = REF_PHOTOS_DIR / f"ref_{user_id}_{uuid.uuid4().hex[:8]}.jpg"
+    photo_obj = update.message.photo[-1]
+    tg_file = await photo_obj.get_file()
+    await tg_file.download_to_drive(custom_path=str(ref_path))
+
+    wait_msg = await update.message.reply_text("🖼️ ပုံနဲ့ Topic အတွက် Story draft စဉ်းစားနေပါတယ်...")
+    story_id, entry = await _create_story_draft_entry(
+        user_id=user_id,
+        topic=topic,
+        ref_photo_path=str(ref_path),
+    )
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+    preview_txt, kb = _format_story_preview(story_id, entry)
+    await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
 
 
 async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -936,20 +1137,7 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     topic = sanitize_burmese_text(raw_text)
     wait_msg = await update.message.reply_text("✍️ Story draft စဉ်းစားနေပါတယ်...")
-    script = await build_short_script(topic)
-
-    story_id = uuid.uuid4().hex[:10]
-    store = _load_pending_stories()
-    now_ts = time.time()
-    store = {k: v for k, v in store.items() if (now_ts - float(v.get("created_ts") or 0)) < 7200}
-    entry = {
-        "user_id": user_id,
-        "topic": topic,
-        "script": script,
-        "created_ts": now_ts,
-    }
-    store[story_id] = entry
-    _save_pending_stories(store)
+    story_id, entry = await _create_story_draft_entry(user_id=user_id, topic=topic)
 
     try:
         await wait_msg.delete()
@@ -983,9 +1171,13 @@ async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text("ဒီ Story draft က သက်တမ်းကုန်သွားပါပြီ။ Topic အသစ် ပြန်ပို့ပေးပါ။")
         return
 
+    ref_photo_str = str(entry.get("ref_photo_path") or "")
+
     if action == "storyno":
         store.pop(story_id, None)
         _save_pending_stories(store)
+        if ref_photo_str:
+            Path(ref_photo_str).unlink(missing_ok=True)
         await query.message.reply_text("❌ Story draft ကို ပယ်ဖျက်လိုက်ပါပြီ။")
         return
 
@@ -1014,14 +1206,93 @@ async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if action == "storygo":
         store.pop(story_id, None)
         _save_pending_stories(store)
-        await _render_and_send_confirmed_story(
+        await _prepare_voice_and_images_for_confirm(
             chat_id=query.message.chat_id,
             user_id=query.from_user.id,
             message_id=query.message.message_id,
             topic=entry.get("topic") or "",
             script=entry.get("script") or {},
             context=context,
+            ref_photo_path=ref_photo_str,
         )
+
+
+async def handle_image_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.message:
+        return
+    await query.answer()
+
+    data = query.data or ""
+    if ":" not in data:
+        return
+    action, img_job_id = data.split(":", 1)
+
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    item = _PENDING_IMAGE_JOBS.get(img_job_id)
+    if not item:
+        await query.message.reply_text("ဒီ Scene images draft က သက်တမ်းကုန်သွားပါပြီ။ Topic အသစ် ပြန်ပို့ပေးပါ။")
+        return
+
+    ref_photo_str = str(item.get("ref_photo_path") or "")
+
+    if action == "imgno":
+        _PENDING_IMAGE_JOBS.pop(img_job_id, None)
+        job_dir: Path = item["job_dir"]
+        _cleanup_job_dir(job_dir, [item.get("mp3_path")] + list(item.get("scene_paths") or []))
+        if ref_photo_str:
+            Path(ref_photo_str).unlink(missing_ok=True)
+        await query.message.reply_text("❌ Scene images ကို ပယ်ဖျက်လိုက်ပါပြီ။")
+        return
+
+    if action == "imgre":
+        regen_msg = await query.message.reply_text("🔄 Scene ပုံ (၅ ပုံ) အသစ် ပြန်ထုတ်နေပါတယ်...")
+        job_dir: Path = item["job_dir"]
+        old_scenes: list[Path] = list(item.get("scene_paths") or [])
+        for p in old_scenes:
+            if p.exists():
+                p.unlink(missing_ok=True)
+        ref_path_obj = Path(ref_photo_str) if ref_photo_str else None
+        try:
+            new_scenes = await asyncio.to_thread(
+                make_scene_images,
+                job_dir,
+                bool(item.get("is_eerie")),
+                str(item.get("topic") or ""),
+                str(item.get("narration") or ""),
+                5,
+                ref_path_obj,
+            )
+            item["scene_paths"] = new_scenes
+            item["created_ts"] = time.time()
+            _PENDING_IMAGE_JOBS[img_job_id] = item
+            try:
+                await regen_msg.delete()
+            except Exception:
+                pass
+            await _send_image_preview(
+                chat_id=query.message.chat_id,
+                img_job_id=img_job_id,
+                topic=str(item.get("topic") or ""),
+                scene_paths=new_scenes,
+                context=context,
+            )
+        except Exception as e:
+            print(f"[IMAGE REGEN ERROR] {type(e).__name__}: {e}", flush=True)
+            try:
+                await regen_msg.edit_text(f"❌ ပုံပြန်ထုတ်ရာတွင် Error ဖြစ်ပါတယ်: {str(e)[:150]}")
+            except Exception:
+                pass
+        return
+
+    if action == "imggo":
+        await _render_and_send_confirmed_video(img_job_id=img_job_id, context=context)
+        if ref_photo_str:
+            Path(ref_photo_str).unlink(missing_ok=True)
 
 
 async def _post_init(application) -> None:
@@ -1056,7 +1327,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(handle_patch_callback, pattern=r"^patch(ok|no):"))
     app.add_handler(CallbackQueryHandler(handle_getfile_callback, pattern=r"^getfile:"))
     app.add_handler(CallbackQueryHandler(handle_story_callback, pattern=r"^story(go|re|ed|no):"))
+    app.add_handler(CallbackQueryHandler(handle_image_callback, pattern=r"^img(go|re|no):"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document_upload))
+    app.add_handler(MessageHandler(filters.PHOTO, on_photo_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
     app.add_error_handler(error_handler)
     app.run_polling(drop_pending_updates=True)
