@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import uuid
+import time
 import asyncio
 import subprocess
 import threading
@@ -10,7 +12,7 @@ from urllib import request as urlrequest
 from urllib.error import URLError, HTTPError
 from PIL import Image, ImageDraw, ImageFont
 import edge_tts
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import Conflict
 from telegram.ext import (
     ApplicationBuilder,
@@ -43,6 +45,8 @@ LLM_MODEL = os.getenv("LLM_MODEL", "openrouter/free").strip()
 
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
+PENDING_STORIES_FILE = Path("/tmp/icflow_pending_stories.json")
+_PENDING_EDITS: dict[int, str] = {}
 
 
 class _HealthHandler(BaseHTTPRequestHandler):
@@ -71,13 +75,35 @@ def sanitize_burmese_text(text: str) -> str:
     return t.strip()
 
 
+def _is_eerie_topic(topic: str) -> bool:
+    keywords = [
+        "ခြောက်ခြား",
+        "ကြောက်စရာ",
+        "ည",
+        "သရဲ",
+        "တစ္ဆေ",
+        "လျှို့ဝှက်",
+        "ဆန်းကြယ်",
+        "ထိတ်လန့်",
+        "အမှောင်",
+    ]
+    return any(k in topic for k in keywords)
+
+
 def build_fallback_script(topic: str) -> dict:
     clean = sanitize_burmese_text(topic) or "စကားထာတစ်ပုဒ်"
-    narration = (
-        f"ဒီနေ့ {clean} ဆိုတဲ့အကြောင်းလေးကို ချစ်စရာကောင်းအောင် ပြောပြပေးမယ်နော်။ "
-        "တကယ်တော့ ဒီစကားလေးက ကိုယ့်နေ့စဉ်ဘဝမှာ ထင်ထားတာထက် ပိုပြီး အဓိပ္ပာယ်ရှိတယ်ရှင့်။ "
-        "သင်ရော ဘယ်လို ခံစားရလဲ၊ Comment မှာ ပြောပြပေးသွားပါဦးနော်။"
-    )
+    if _is_eerie_topic(clean):
+        narration = (
+            f"{clean} ဆိုတဲ့ အချိန်ရောက်လာပြီဆိုရင် ပတ်ဝန်းကျင်က အသံတိတ်သွားသလို ခံစားရတယ်နော်။ "
+            "မီးရောင်မှိန်မှိန်အောက်မှာ ထင်ထားတာထက် ပိုပြီး ထူးဆန်းတဲ့ အဖြစ်လေးတွေ ဖြစ်လာတတ်တယ်ရှင့်။ "
+            "ဒီလိုအချိန်မျိုးမှာ သင်ရော ဘယ်လို ခံစားရလဲ၊ Comment မှာ ပြောပြပေးသွားပါဦးနော်။"
+        )
+    else:
+        narration = (
+            f"ဒီနေ့ {clean} ဆိုတဲ့အကြောင်းလေးကို ချစ်စရာကောင်းအောင် ပြောပြပေးမယ်နော်။ "
+            "တကယ်တော့ ဒီအကြောင်းလေးက ကိုယ့်နေ့စဉ်ဘဝမှာ ထင်ထားတာထက် ပိုပြီး အဓိပ္ပာယ်ရှိတယ်ရှင့်။ "
+            "သင်ရော ဘယ်လို ခံစားရလဲ၊ Comment မှာ ပြောပြပေးသွားပါဦးနော်။"
+        )
     return {
         "title": f"{clean} | Short",
         "narration": sanitize_burmese_text(narration),
@@ -93,19 +119,20 @@ def _post_chat_completion(
     extra_headers: dict[str, str] | None = None,
 ) -> dict | None:
     prompt = (
-        "ပေးထားတဲ့ Topic ရဲ့ အဓိပ္ပာယ်ကို တိတိကျကျ နားလည်ပြီး "
-        "မိန်းခလေးတစ်ယောက်က TikTok / Reels / Shorts မှာ ရင်းရင်းနှီးနှီးနဲ့ ချစ်စရာကောင်းအောင် "
-        "စကားပြောနေသလို မြန်မာ script တစ်ခု ရေးပေးပါ။\n"
+        "ပေးထားတဲ့ Topic ရဲ့ အဓိပ္ပာယ်နဲ့ mood (ဥပမာ - ခြောက်ခြားစရာ၊ ရင်ခုန်စရာ၊ ဟာသ၊ ဗဟုသုတ၊ "
+        "စိတ်ခံစားချက်၊ နေ့စဉ်ဘဝ) ကို ကိုယ်တိုင် သဘာဝကျကျ ခွဲခြားပြီး "
+        "အဲ့ဒီ topic ပုံစံနဲ့ အကိုက်ညီဆုံး မိန်းခလေးပြောဟန် short-form story script တစ်ခု ရေးပေးပါ။\n"
         "စည်းမျဉ်းများ:\n"
-        "1) Topic နဲ့ တိုက်ရိုက်သက်ဆိုင်ပြီး အဓိပ္ပာယ်မှန်ကန်တဲ့ စကားလုံးများကိုသာ သုံးပါ "
-        "(အဓိပ္ပာယ်မပြည့်စုံတဲ့ စကားစုများ၊ အတင်းလုပ်ကြံထားတဲ့ မသက်ဆိုင်တဲ့ ဇာတ်ကောင်များ မထည့်ပါနှင့်)။\n"
-        "2) မိန်းခလေး ပြောဟန်အတိုင်း 'နော်'၊ 'ရှင့်'၊ 'ပါတယ်' တို့ကို သဘာဝကျကျ သုံးပြီး "
-        "'ခင်ဗျာ' ကို လုံးဝ မသုံးပါနှင့်။\n"
-        "3) စုစုပေါင်း ၃ ကြောင်းသာ ရေးပါ (တစ်ကြောင်းချင်းစီကို '။' ဖြင့် အဆုံးသတ်ပါ)။\n"
-        "   - ပထမစာကြောင်း: စိတ်ဝင်စားစေမယ့် အစချက် (Hook)\n"
-        "   - ဒုတိယစာကြောင်း: Topic ရဲ့ အနှစ်သာရ ဒါမှမဟုတ် ထိမိတဲ့ အတွေးလေး\n"
-        "   - တတိယစာကြောင်း: Comment မှာ ပြန်ဖြေချင်စိတ်ဖြစ်စေမယ့် နွေးထွေးတဲ့ အဆုံးသတ်\n"
-        "4) JSON format ဖြင့်သာ ပြန်ပါ (keys: title, narration, caption)။\n"
+        "1) Topic နဲ့ တိုက်ရိုက်သက်ဆိုင်ပြီး စာကြောင်း ၃ ကြောင်းလုံး ဇာတ်လမ်းဆက်/အဓိပ္ပာယ် ရှေ့နောက်ညီပါစေ "
+        "(အဓိပ္ပာယ်မပြည့်စုံတဲ့ စကားစုများ သို့မဟုတ် အဓိပ္ပာယ်လွဲ စကားလုံးများ မသုံးပါနှင့်)။\n"
+        "2) Topic mood နဲ့ ကိုက်ညီတဲ့ လေသံကို သုံးပါ (ခြောက်ခြားစရာဆို ခပ်တိုးတိုး ရင်ခုန်ခြောက်ခြားဟန်၊ "
+        "ပျော်စရာ/ဟာသဆို ပေါ့ပါးသွက်လက်ဟန်၊ အတွေး/ဘဝဆို နွေးထွေးထိမိဟန်)။\n"
+        "3) မိန်းခလေး ပြောဟန်အတိုင်း 'နော်'၊ 'ရှင့်'၊ 'ပါတယ်' တို့ကို သဘာဝကျကျ သုံးပြီး 'ခင်ဗျာ' မသုံးပါနှင့်။\n"
+        "4) စုစုပေါင်း ၃ ကြောင်းသာ ရေးပါ (တစ်ကြောင်းချင်းစီကို '။' ဖြင့် အဆုံးသတ်ပါ)။\n"
+        "   - ပထမစာကြောင်း: ချက်ချင်း ဆွဲခေါ်နိုင်မယ့် အစချက် (Hook)\n"
+        "   - ဒုတိယစာကြောင်း: Topic ရဲ့ အနှစ်သာရ / ဇာတ်လမ်းအလယ်ပိုင်း / အတွေးအခေါ်\n"
+        "   - တတိယစာကြောင်း: Comment မှာ ပြောချင်စိတ်ဖြစ်စေမယ့် ထိမိတဲ့ အဆုံးသတ်\n"
+        "5) JSON format ဖြင့်သာ ပြန်ပါ (keys: title, narration, caption)။\n"
         f"Topic: {topic}"
     )
     payload = {
@@ -152,7 +179,7 @@ def _post_chat_completion(
 def _call_external_llm_sync(topic: str) -> dict | None:
     if GROQ_API_KEY:
         groq_candidates: list[str] = []
-        for m in ["qwen/qwen3.8-27b", GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
+        for m in [GROQ_MODEL, "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"]:
             if m and m not in groq_candidates:
                 groq_candidates.append(m)
 
@@ -210,17 +237,19 @@ async def build_short_script(topic: str) -> dict:
     return build_fallback_script(clean)
 
 
-async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural") -> None:
+async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural", eerie: bool = False) -> None:
     out_mp3.parent.mkdir(parents=True, exist_ok=True)
     spoken = sanitize_burmese_text(text)
     if not spoken:
         return
+    rate = "-4%" if eerie else "+3%"
+    pitch = "-1Hz" if eerie else "+2Hz"
     await asyncio.wait_for(
         edge_tts.Communicate(
             text=spoken,
             voice=voice,
-            rate="+3%",
-            pitch="+2Hz",
+            rate=rate,
+            pitch=pitch,
         ).save(str(out_mp3)),
         timeout=45,
     )
@@ -414,36 +443,71 @@ def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_tex
             f.unlink(missing_ok=True)
 
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.message:
-        await update.message.reply_text(
-            "Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - စကားထာတစ်ပုဒ်)။ Short ဗီဒီယို ဖန်တီးပြီး ပြန်ပို့ပေးပါမယ်။"
-        )
+def _load_pending_stories() -> dict:
+    if not PENDING_STORIES_FILE.exists():
+        return {}
+    try:
+        data = json.loads(PENDING_STORIES_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
-async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    handled = await handle_py_file_upload(update, context)
-    if not handled and update.message:
-        await update.message.reply_text("လောလောဆယ် topic စာသား သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+def _save_pending_stories(data: dict) -> None:
+    try:
+        PENDING_STORIES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        PENDING_STORIES_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        print(f"[STORY STORE ERROR] {e}", flush=True)
 
 
-async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not update.message.text:
-        return
-    topic = update.message.text.strip()
+def _format_story_preview(story_id: str, entry: dict) -> tuple[str, InlineKeyboardMarkup]:
+    script = entry.get("script") or {}
+    topic = entry.get("topic") or ""
+    text = (
+        f"📝 *Story Draft* (`{topic}`)\n\n"
+        f"*Title:* {script.get('title', '')}\n\n"
+        f"*Narration:*\n{script.get('narration', '')}\n\n"
+        f"*Caption:* {script.get('caption', '')}\n\n"
+        "ဒီ story ပုံစံနဲ့ ဗီဒီယို ဖန်တီးမလားရှင်?"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Confirm & Make Video", callback_data=f"storygo:{story_id}"),
+            InlineKeyboardButton("🔄 Regenerate", callback_data=f"storyre:{story_id}"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Edit Script", callback_data=f"storyed:{story_id}"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"storyno:{story_id}"),
+        ],
+    ])
+    return text, kb
+
+
+async def _render_and_send_confirmed_story(
+    chat_id: int,
+    user_id: int,
+    message_id: int,
+    topic: str,
+    script: dict,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
     print(f"[JOB START] topic={topic!r}", flush=True)
-    status_msg = await update.message.reply_text("⏳ Short ဗီဒီယို ဖန်တီးနေပါတယ်...")
+    status_msg = await context.bot.send_message(chat_id=chat_id, text="⏳ ဗီဒီယို ဖန်တီးနေပါတယ်...")
 
-    job_id = f"short_{update.message.message_id}"
+    job_id = f"short_{user_id}_{message_id}_{uuid.uuid4().hex[:6]}"
     job_dir = WORK_DIR / job_id
     mp3_path = job_dir / "voice.mp3"
     img_path = job_dir / "bg.png"
     mp4_path = job_dir / "out.mp4"
 
     try:
-        script = await build_short_script(topic)
+        narration = sanitize_burmese_text(script.get("narration", ""))
+        title = sanitize_burmese_text(script.get("title") or f"{topic} | Short")
+        caption = sanitize_burmese_text(script.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
+
         print("[STEP 1] Generating voice...", flush=True)
-        await make_voice(script["narration"], mp3_path)
+        await make_voice(narration, mp3_path, eerie=_is_eerie_topic(topic))
         print("[STEP 2] Generating image & rendering mp4...", flush=True)
         await asyncio.to_thread(make_placeholder_image, img_path)
         await asyncio.to_thread(
@@ -451,15 +515,19 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             img_path,
             mp3_path,
             mp4_path,
-            script["narration"],
+            narration,
         )
         print("[STEP 3] Sending video...", flush=True)
         with open(mp4_path, "rb") as vid:
-            await update.message.reply_video(
+            await context.bot.send_video(
+                chat_id=chat_id,
                 video=vid,
-                caption=f"{script['title']}\n\n{script['caption']}",
+                caption=f"{title}\n\n{caption}",
             )
-        await status_msg.delete()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
         print("[JOB DONE]", flush=True)
     except Exception as e:
         print(f"[JOB ERROR] {type(e).__name__}: {e}", flush=True)
@@ -476,6 +544,129 @@ async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 job_dir.rmdir()
             except OSError:
                 pass
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message:
+        await update.message.reply_text(
+            "Topic တစ်ခု ရေးပို့လိုက်ပါ (ဥပမာ - ခြောက်ခြားစရာည၊ စကားထာတစ်ပုဒ်)။ "
+            "Story draft အရင်ပြပေးပြီး Confirm လုပ်မှ ဗီဒီယို ဖန်တီးပေးပါမယ်။"
+        )
+
+
+async def on_document_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    handled = await handle_py_file_upload(update, context)
+    if not handled and update.message:
+        await update.message.reply_text("လောလောဆယ် topic စာသား သို့မဟုတ် `.py` admin ဖိုင်ကိုသာ လက်ခံပါတယ်။")
+
+
+async def on_topic_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.text or not update.effective_user:
+        return
+    user_id = update.effective_user.id
+    raw_text = update.message.text.strip()
+
+    editing_story_id = _PENDING_EDITS.pop(user_id, None)
+    if editing_story_id:
+        store = _load_pending_stories()
+        entry = store.get(editing_story_id)
+        if entry:
+            entry["script"]["narration"] = sanitize_burmese_text(raw_text)
+            entry["created_ts"] = time.time()
+            store[editing_story_id] = entry
+            _save_pending_stories(store)
+            preview_txt, kb = _format_story_preview(editing_story_id, entry)
+            await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
+            return
+
+    topic = sanitize_burmese_text(raw_text)
+    wait_msg = await update.message.reply_text("✍️ Story draft စဉ်းစားနေပါတယ်...")
+    script = await build_short_script(topic)
+
+    story_id = uuid.uuid4().hex[:10]
+    store = _load_pending_stories()
+    now_ts = time.time()
+    store = {k: v for k, v in store.items() if (now_ts - float(v.get("created_ts") or 0)) < 7200}
+    entry = {
+        "user_id": user_id,
+        "topic": topic,
+        "script": script,
+        "created_ts": now_ts,
+    }
+    store[story_id] = entry
+    _save_pending_stories(store)
+
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
+
+    preview_txt, kb = _format_story_preview(story_id, entry)
+    await update.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
+
+
+async def handle_story_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.message:
+        return
+    await query.answer()
+
+    data = query.data or ""
+    if ":" not in data:
+        return
+    action, story_id = data.split(":", 1)
+
+    store = _load_pending_stories()
+    entry = store.get(story_id)
+
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    if not entry:
+        await query.message.reply_text("ဒီ Story draft က သက်တမ်းကုန်သွားပါပြီ။ Topic အသစ် ပြန်ပို့ပေးပါ။")
+        return
+
+    if action == "storyno":
+        store.pop(story_id, None)
+        _save_pending_stories(store)
+        await query.message.reply_text("❌ Story draft ကို ပယ်ဖျက်လိုက်ပါပြီ။")
+        return
+
+    if action == "storyed":
+        _PENDING_EDITS[query.from_user.id] = story_id
+        await query.message.reply_text(
+            "✏️ ပြင်လိုတဲ့ narration စာသားအသစ်ကို ရိုက်ပို့ပေးပါ (ပို့ပြီးတာနဲ့ Preview ပြန်ပြပေးပါမယ်)။"
+        )
+        return
+
+    if action == "storyre":
+        regen_msg = await query.message.reply_text("🔄 Story အသစ် ပြန်ရေးနေပါတယ်...")
+        new_script = await build_short_script(entry.get("topic") or "စကားထာတစ်ပုဒ်")
+        entry["script"] = new_script
+        entry["created_ts"] = time.time()
+        store[story_id] = entry
+        _save_pending_stories(store)
+        try:
+            await regen_msg.delete()
+        except Exception:
+            pass
+        preview_txt, kb = _format_story_preview(story_id, entry)
+        await query.message.reply_text(preview_txt, reply_markup=kb, parse_mode="Markdown")
+        return
+
+    if action == "storygo":
+        store.pop(story_id, None)
+        _save_pending_stories(store)
+        await _render_and_send_confirmed_story(
+            chat_id=query.message.chat_id,
+            user_id=query.from_user.id,
+            message_id=query.message.message_id,
+            topic=entry.get("topic") or "",
+            script=entry.get("script") or {},
+            context=context,
+        )
 
 
 async def _post_init(application) -> None:
@@ -509,6 +700,7 @@ def main() -> None:
     app.add_handler(CommandHandler("getfile", getfile_command))
     app.add_handler(CallbackQueryHandler(handle_patch_callback, pattern=r"^patch(ok|no):"))
     app.add_handler(CallbackQueryHandler(handle_getfile_callback, pattern=r"^getfile:"))
+    app.add_handler(CallbackQueryHandler(handle_story_callback, pattern=r"^story(go|re|ed|no):"))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document_upload))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_topic_message))
     app.add_error_handler(error_handler)
@@ -517,7 +709,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-
