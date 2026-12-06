@@ -534,8 +534,9 @@ async def _render_and_send_confirmed_story(
         title = sanitize_burmese_text(script.get("title") or f"{topic} | Short")
         caption = sanitize_burmese_text(script.get("caption") or f"{topic} — ဗီဒီယိုတိုလေး။ #Shorts")
 
+        is_eerie = _is_eerie_topic(topic)
         print("[STEP 1] Generating voice...", flush=True)
-        await make_voice(narration, mp3_path, eerie=_is_eerie_topic(topic))
+        await make_voice(narration, mp3_path, eerie=is_eerie)
         print("[STEP 2] Generating image & rendering mp4...", flush=True)
         await asyncio.to_thread(make_placeholder_image, img_path, is_eerie, topic)
         await asyncio.to_thread(
@@ -737,3 +738,7 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+
+
