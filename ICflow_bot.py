@@ -43,9 +43,16 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1/chat/completions").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "openrouter/free").strip()
 
+POLLINATIONS_API_KEY = os.getenv("POLLINATIONS_API_KEY", "").strip()
+VIDEO_API_URL = os.getenv("VIDEO_API_URL", "").strip()
+VIDEO_API_KEY = os.getenv("VIDEO_API_KEY", "").strip()
+VIDEO_API_URLS = [u.strip() for u in os.getenv("VIDEO_API_URLS", "").split(",") if u.strip()]
+VIDEO_API_KEYS = [k.strip() for k in os.getenv("VIDEO_API_KEYS", "").split(",") if k.strip()]
+
 WORK_DIR = Path("tmp_shorts")
 FONT_PATH = Path("fonts/NotoSansMyanmar-Regular.ttf")
 PENDING_STORIES_FILE = Path("/tmp/icflow_pending_stories.json")
+VIDEO_ROTATION_FILE = Path("/tmp/icflow_video_rotation.json")
 _PENDING_EDITS: dict[int, str] = {}
 
 
@@ -255,6 +262,70 @@ async def make_voice(text: str, out_mp3: Path, voice: str = "my-MM-NilarNeural",
     )
 
 
+def _split_story_segments(text: str, parts_count: int = 5) -> list[str]:
+    clean = sanitize_burmese_text(text)
+    if not clean:
+        return [""] * parts_count
+    raw_parts = [p.strip() for p in re.split(r"(?<=[။\.\!\?])\s*", clean) if p.strip()]
+    if len(raw_parts) >= parts_count:
+        grouped: list[str] = []
+        step = max(1, (len(raw_parts) + parts_count - 1) // parts_count)
+        for i in range(0, len(raw_parts), step):
+            merged = " ".join(raw_parts[i:i + step]).strip()
+            if merged:
+                grouped.append(merged)
+        while len(grouped) < parts_count:
+            grouped.append(grouped[-1])
+        return grouped[:parts_count]
+
+    words = clean.split(" ")
+    if len(words) <= parts_count:
+        res = list(words)
+        while len(res) < parts_count:
+            res.append(clean)
+        return res[:parts_count]
+
+    segments: list[str] = []
+    total_w = len(words)
+    start_i = 0
+    for idx in range(parts_count):
+        rem_parts = parts_count - idx
+        take = max(1, (total_w - start_i + rem_parts - 1) // rem_parts)
+        seg = " ".join(words[start_i:start_i + take]).strip()
+        segments.append(seg or clean)
+        start_i += take
+    return segments
+
+
+def _build_scene_prompts(topic: str, narration: str, eerie: bool = False, scene_count: int = 5) -> list[str]:
+    chunks = _split_story_segments(narration, parts_count=scene_count)
+    while len(chunks) < scene_count:
+        chunks.append(topic or "story scene")
+
+    base_tone = (
+        "dark moody atmospheric scene, mysterious shadows, cinematic film lighting, expressive human character, no text, no watermark"
+        if eerie
+        else "cinematic storytelling scene, expressive human character in natural action, warm morning or soft ambient light, realistic emotion, no text, no watermark"
+    )
+    scene_angles = [
+        "wide establishing shot introducing the character and environment",
+        "medium shot showing character expression and beginning of action",
+        "close-up emotional reaction and key moment of the story",
+        "dynamic movement shot showing progression and interaction",
+        "cinematic closing shot with reflective mood and atmospheric depth",
+    ]
+    prompts: list[str] = []
+    for idx in range(scene_count):
+        c_txt = chunks[idx][:110]
+        ang = scene_angles[idx % len(scene_angles)]
+        p = (
+            f"{base_tone}, {ang}, "
+            f"inspired by topic '{topic}' and scene '{c_txt}', vertical 9:16 framing"
+        )
+        prompts.append(p)
+    return prompts
+
+
 def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     bg_hex = "#160A18" if eerie else "#0F2544"
@@ -268,32 +339,167 @@ def _fallback_solid_image(out_png: Path, eerie: bool = False) -> None:
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def make_placeholder_image(out_png: Path, eerie: bool = False, topic: str = "") -> None:
+def _download_pollinations_scene(prompt: str, out_png: Path, eerie: bool = False) -> None:
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    mood_desc = (
-        "dark moody atmospheric scene, subtle eerie shadows, cinematic lighting, no text, no watermark"
-        if eerie
-        else "clean modern cinematic scene, soft depth of field, warm-cool balanced lighting, no text, no watermark"
-    )
-    subject = topic.strip() if topic.strip() else "abstract visual story"
-    prompt = f"{subject}, {mood_desc}, vertical 9:16 composition"
     encoded_prompt = urlrequest.quote(prompt)
     url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=720&height=1280&nologo=true"
+    headers = {"User-Agent": "ICflowBot/1.0"}
+    if POLLINATIONS_API_KEY:
+        headers["Authorization"] = f"Bearer {POLLINATIONS_API_KEY}"
 
     try:
-        req = urlrequest.Request(url, headers={"User-Agent": "ICflowBot/1.0"})
+        req = urlrequest.Request(url, headers=headers)
         with urlrequest.urlopen(req, timeout=25) as resp:
             img_bytes = resp.read()
         if not img_bytes:
             raise RuntimeError("Empty image response")
         out_png.write_bytes(img_bytes)
-        # Verify valid image with Pillow and normalize size
         with Image.open(out_png) as im:
             im.convert("RGB").resize((720, 1280)).save(out_png, format="PNG")
-        print("[AI VISUAL SUCCESS] provider=pollinations", flush=True)
+        print(f"[AI VISUAL SUCCESS] file={out_png.name}", flush=True)
     except Exception as e:
-        print(f"[AI VISUAL FALLBACK] {type(e).__name__}: {e}", flush=True)
+        print(f"[AI VISUAL FALLBACK] file={out_png.name} err={type(e).__name__}: {e}", flush=True)
         _fallback_solid_image(out_png, eerie=eerie)
+
+
+def make_scene_images(
+    out_dir: Path,
+    eerie: bool = False,
+    topic: str = "",
+    narration: str = "",
+    scene_count: int = 5,
+) -> list[Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prompts = _build_scene_prompts(topic=topic, narration=narration, eerie=eerie, scene_count=scene_count)
+    paths: list[Path] = []
+    for i, pr in enumerate(prompts):
+        p = out_dir / f"scene_{i}.png"
+        _download_pollinations_scene(pr, p, eerie=eerie)
+        paths.append(p)
+    return paths
+
+
+def make_placeholder_image(out_png: Path, eerie: bool = False, topic: str = "") -> None:
+    prompts = _build_scene_prompts(topic=topic, narration=topic, eerie=eerie, scene_count=5)
+    _download_pollinations_scene(prompts[0], out_png, eerie=eerie)
+
+
+def _get_video_providers() -> list[tuple[str, str]]:
+    urls = list(VIDEO_API_URLS)
+    if VIDEO_API_URL and VIDEO_API_URL not in urls:
+        urls.insert(0, VIDEO_API_URL)
+    providers: list[tuple[str, str]] = []
+    for idx, u in enumerate(urls):
+        key = ""
+        if idx < len(VIDEO_API_KEYS) and VIDEO_API_KEYS[idx]:
+            key = VIDEO_API_KEYS[idx]
+        elif VIDEO_API_KEY:
+            key = VIDEO_API_KEY
+        providers.append((u, key))
+    return providers
+
+
+def _pick_rotating_provider_order(providers: list[tuple[str, str]]) -> list[tuple[int, str, str]]:
+    if not providers:
+        return []
+    last_idx = -1
+    try:
+        if VIDEO_ROTATION_FILE.exists():
+            data = json.loads(VIDEO_ROTATION_FILE.read_text(encoding="utf-8"))
+            last_idx = int(data.get("last_idx", -1))
+    except Exception:
+        last_idx = -1
+
+    start_idx = (last_idx + 1) % len(providers)
+    ordered = [
+        (
+            (start_idx + offset) % len(providers),
+            providers[(start_idx + offset) % len(providers)][0],
+            providers[(start_idx + offset) % len(providers)][1],
+        )
+        for offset in range(len(providers))
+    ]
+    try:
+        VIDEO_ROTATION_FILE.parent.mkdir(parents=True, exist_ok=True)
+        VIDEO_ROTATION_FILE.write_text(json.dumps({"last_idx": start_idx}), encoding="utf-8")
+    except Exception:
+        pass
+    return ordered
+
+
+def _try_download_video_clip_from_provider(
+    api_url: str,
+    api_key: str,
+    prompt: str,
+    out_mp4: Path,
+    seg_dur: float,
+) -> bool:
+    if not api_url:
+        return False
+    payload = {
+        "prompt": prompt,
+        "duration": max(3, min(8, int(round(seg_dur)))),
+        "aspect_ratio": "9:16",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "ICflowBot/1.0",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    try:
+        req = urlrequest.Request(
+            api_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urlrequest.urlopen(req, timeout=45) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read()
+        if not raw:
+            return False
+        if "video/" in ctype or raw[:4] == b"\x00\x00\x00\x18" or b"ftyp" in raw[:16]:
+            out_mp4.write_bytes(raw)
+            return True
+        parsed = json.loads(raw.decode("utf-8", errors="ignore"))
+        video_url = (
+            parsed.get("video_url")
+            or parsed.get("url")
+            or (parsed.get("data") or [{}])[0].get("url")
+        )
+        if video_url:
+            vreq = urlrequest.Request(video_url, headers={"User-Agent": "ICflowBot/1.0"})
+            with urlrequest.urlopen(vreq, timeout=45) as vresp:
+                out_mp4.write_bytes(vresp.read())
+            return out_mp4.exists() and out_mp4.stat().st_size > 1000
+    except Exception as e:
+        print(f"[AI VIDEO API TRY FAILED] url={api_url[:40]} err={type(e).__name__}: {e}", flush=True)
+    return False
+
+
+def _make_motion_clip_from_image(img_path: Path, out_clip: Path, seg_dur: float, idx: int) -> None:
+    dur = max(1.5, round(seg_dur, 2))
+    pan_x = (
+        "min(iw-ow,max(0,(iw-ow)*(0.5+0.25*sin(t*0.7))))"
+        if idx % 2 == 0
+        else "min(iw-ow,max(0,(iw-ow)*(0.5-0.25*cos(t*0.7))))"
+    )
+    pan_y = "min(ih-oh,max(0,(ih-oh)*(0.5+0.15*cos(t*0.5))))"
+    vf_str = f"scale=900:1600,crop=720:1280:{pan_x}:{pan_y},fps=12,format=yuv420p"
+    cmd = [
+        "ffmpeg", "-y",
+        "-threads", "1",
+        "-loop", "1", "-r", "12", "-t", f"{dur:.2f}", "-i", str(img_path),
+        "-vf", vf_str,
+        "-an",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+        "-threads", "1",
+        str(out_clip),
+    ]
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 def get_audio_duration(audio_mp3: Path) -> float:
     cmd = [
@@ -311,7 +517,13 @@ def get_audio_duration(audio_mp3: Path) -> float:
     return 10.0
 
 
-def _wrap_pil_lines(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, max_width: int, max_lines: int = 3) -> list[str]:
+def _wrap_pil_lines(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+    max_lines: int = 3,
+) -> list[str]:
     clean = sanitize_burmese_text(text)
     if not clean:
         return []
@@ -362,9 +574,14 @@ def _make_subtitle_card_png(chunk_text: str, font_path: Path, out_card_png: Path
     total_h = len(lines) * line_h
     pad_x, pad_y = 24, 18
 
-    box_w = min(card_w - 20, max(
-        [draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0] for ln in lines] or [200]
-    ) + pad_x * 2)
+    box_w = min(
+        card_w - 20,
+        max(
+            [draw.textbbox((0, 0), ln, font=font)[2] - draw.textbbox((0, 0), ln, font=font)[0] for ln in lines]
+            or [200]
+        )
+        + pad_x * 2,
+    )
     box_h = total_h + pad_y * 2
     x0 = (card_w - box_w) // 2
     y0 = max(10, (card_h - box_h) // 2)
@@ -386,83 +603,175 @@ def _make_subtitle_card_png(chunk_text: str, font_path: Path, out_card_png: Path
     img.save(out_card_png)
 
 
-def render_short_mp4(img_png: Path, audio_mp3: Path, out_mp4: Path, subtitle_text: str = "") -> None:
+def render_short_mp4(
+    img_png: Path,
+    audio_mp3: Path,
+    out_mp4: Path,
+    subtitle_text: str = "",
+    scene_paths: list[Path] | None = None,
+    topic: str = "",
+    eerie: bool = False,
+) -> None:
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     font_exists = FONT_PATH.exists()
     print(f"[SUBTITLE CHECK] exists={font_exists} path={FONT_PATH}", flush=True)
 
+    scenes = [p for p in (scene_paths or []) if p.exists()]
+    if not scenes:
+        scenes = [img_png]
+
+    scene_count = 5
+    duration = get_audio_duration(audio_mp3)
+    scene_segments = _split_story_segments(subtitle_text or topic, parts_count=scene_count)
+    sub_chunks = split_subtitle_chunks(subtitle_text, chunks=3) if subtitle_text else ["", "", ""]
+
+    weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in scene_segments]
+    total_weight = float(sum(weights))
+
+    seg_durations: list[float] = []
+    for i in range(scene_count):
+        seg_dur = max(1.5, duration * (weights[i] / total_weight))
+        seg_durations.append(seg_dur)
+    scale_factor = duration / max(0.1, sum(seg_durations))
+    seg_durations = [max(1.5, round(d * scale_factor, 2)) for d in seg_durations]
+
+    sub_weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in sub_chunks]
+    sub_total = float(sum(sub_weights))
+    windows: list[tuple[float, float]] = []
+    sub_cursor = 0.0
+    for i in range(3):
+        sd = duration * (sub_weights[i] / sub_total)
+        st = round(sub_cursor, 2)
+        sub_cursor += sd
+        et = round(duration if i == 2 else sub_cursor, 2)
+        windows.append((st, et))
+
+    prompts = _build_scene_prompts(
+        topic=topic,
+        narration=subtitle_text or topic,
+        eerie=eerie,
+        scene_count=scene_count,
+    )
+    providers = _pick_rotating_provider_order(_get_video_providers())
+    selected_provider: tuple[int, str, str] | None = None
+
     created_files: list[Path] = []
-    inputs = [
-        "-loop", "1", "-r", "10", "-i", str(img_png),
+    clip_paths: list[Path] = []
+
+    for i in range(scene_count):
+        s_img = scenes[i % len(scenes)]
+        clip_path = out_mp4.parent / f"clip_{i}.mp4"
+        created_files.append(clip_path)
+        got_api_clip = False
+
+        if providers:
+            if selected_provider is None:
+                for p_idx, p_url, p_key in providers:
+                    if _try_download_video_clip_from_provider(p_url, p_key, prompts[i], clip_path, seg_durations[i]):
+                        selected_provider = (p_idx, p_url, p_key)
+                        got_api_clip = True
+                        print(f"[VIDEO PROVIDER LOCKED] idx={p_idx} url={p_url[:40]}", flush=True)
+                        break
+            else:
+                p_idx, p_url, p_key = selected_provider
+                got_api_clip = _try_download_video_clip_from_provider(
+                    p_url, p_key, prompts[i], clip_path, seg_durations[i]
+                )
+
+        if got_api_clip:
+            print(f"[AI VIDEO CLIP SUCCESS] scene={i}", flush=True)
+            norm_clip = out_mp4.parent / f"norm_clip_{i}.mp4"
+            created_files.append(norm_clip)
+            norm_cmd = [
+                "ffmpeg", "-y",
+                "-threads", "1",
+                "-i", str(clip_path),
+                "-t", f"{seg_durations[i]:.2f}",
+                "-vf", "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2,fps=12,format=yuv420p",
+                "-an",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
+                "-threads", "1",
+                str(norm_clip),
+            ]
+            res_n = subprocess.run(norm_cmd, capture_output=True, text=True, timeout=90)
+            if res_n.returncode == 0 and norm_clip.exists():
+                clip_paths.append(norm_clip)
+                continue
+
+        _make_motion_clip_from_image(s_img, clip_path, seg_durations[i], i)
+        clip_paths.append(clip_path)
+
+    concat_list_path = out_mp4.parent / "clips.txt"
+    merged_video_path = out_mp4.parent / "merged_raw.mp4"
+    created_files.extend([concat_list_path, merged_video_path])
+    concat_list_path.write_text(
+        "\n".join(f"file '{p.resolve().as_posix()}'" for p in clip_paths),
+        encoding="utf-8",
+    )
+
+    concat_cmd = [
+        "ffmpeg", "-y",
+        "-threads", "1",
+        "-f", "concat", "-safe", "0", "-i", str(concat_list_path),
+        "-c:v", "copy",
+        str(merged_video_path),
+    ]
+    res_c = subprocess.run(concat_cmd, capture_output=True, text=True, timeout=60)
+    if res_c.returncode != 0:
+        raise RuntimeError(f"ffmpeg concat failed: {res_c.stderr[-200:]}")
+
+    inputs: list[str] = [
+        "-i", str(merged_video_path),
         "-i", str(audio_mp3),
     ]
+    filter_lines: list[str] = []
+    prev_label = "[0:v]"
 
     if subtitle_text and font_exists:
-        chunks = split_subtitle_chunks(subtitle_text, chunks=3)
-        duration = get_audio_duration(audio_mp3)
-        weights = [max(4, len(re.sub(r"\s+", "", c))) + 3 for c in chunks]
-        total_weight = float(sum(weights))
-
-        filter_lines = [
-            "[0:v]scale=720:1280:force_original_aspect_ratio=decrease,"
-            "pad=720:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p[base]"
-        ]
-        prev_label = "[base]"
-        cursor_t = 0.0
-
-        for idx, chunk in enumerate(chunks):
+        for idx, chunk in enumerate(sub_chunks):
             card_path = out_mp4.parent / f"sub_card_{idx}.png"
             _make_subtitle_card_png(chunk, FONT_PATH, card_path)
             created_files.append(card_path)
 
-            inputs.extend(["-loop", "1", "-r", "10", "-i", str(card_path)])
-            in_idx = idx + 2
-
-            chunk_dur = duration * (weights[idx] / total_weight)
-            start_t = round(cursor_t, 2)
-            cursor_t += chunk_dur
-            end_t = round(duration if idx == len(chunks) - 1 else cursor_t, 2)
-            next_label = f"[v{idx}]"
-
+            inputs.extend(["-loop", "1", "-r", "12", "-i", str(card_path)])
+            card_in_idx = 2 + idx
+            st, et = windows[idx]
+            next_label = f"[subv{idx}]"
             filter_lines.append(
-                f"{prev_label}[{in_idx}:v]overlay=x=(W-w)/2:y=H*0.66:"
-                f"enable='between(t,{start_t},{end_t})'{next_label}"
+                f"{prev_label}[{card_in_idx}:v]overlay=x=(W-w)/2:y=H*0.66:"
+                f"enable='between(t,{st},{et})'{next_label}"
             )
             prev_label = next_label
 
-        filter_complex = ";".join(filter_lines)
+    if filter_lines:
         cmd = [
             "ffmpeg", "-y",
             "-threads", "1",
             *inputs,
-            "-filter_complex", filter_complex,
+            "-filter_complex", ";".join(filter_lines),
             "-map", prev_label,
             "-map", "1:a",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30",
             "-threads", "1",
             "-c:a", "aac", "-b:a", "96k",
             "-shortest",
             str(out_mp4),
         ]
     else:
-        vf_str = (
-            "scale=720:1280:force_original_aspect_ratio=decrease,"
-            "pad=720:1280:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
-        )
         cmd = [
             "ffmpeg", "-y",
             "-threads", "1",
             *inputs,
-            "-vf", vf_str,
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "30", "-tune", "stillimage",
-            "-threads", "1",
+            "-map", "0:v",
+            "-map", "1:a",
+            "-c:v", "copy",
             "-c:a", "aac", "-b:a", "96k",
             "-shortest",
             str(out_mp4),
         ]
 
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if res.returncode != 0:
             print("FFMPEG STDERR:", res.stderr[-600:], flush=True)
             raise RuntimeError(f"ffmpeg failed ({res.returncode}): {res.stderr[-200:]}")
@@ -528,6 +837,7 @@ async def _render_and_send_confirmed_story(
     mp3_path = job_dir / "voice.mp3"
     img_path = job_dir / "bg.png"
     mp4_path = job_dir / "out.mp4"
+    scene_paths: list[Path] = []
 
     try:
         narration = sanitize_burmese_text(script.get("narration", ""))
@@ -537,14 +847,26 @@ async def _render_and_send_confirmed_story(
         is_eerie = _is_eerie_topic(topic)
         print("[STEP 1] Generating voice...", flush=True)
         await make_voice(narration, mp3_path, eerie=is_eerie)
-        print("[STEP 2] Generating image & rendering mp4...", flush=True)
-        await asyncio.to_thread(make_placeholder_image, img_path, is_eerie, topic)
+        print("[STEP 2] Generating scene visuals & rendering mp4...", flush=True)
+        scene_paths = await asyncio.to_thread(
+            make_scene_images,
+            job_dir,
+            is_eerie,
+            topic,
+            narration,
+            5,
+        )
+        if scene_paths:
+            img_path = scene_paths[0]
         await asyncio.to_thread(
             render_short_mp4,
             img_path,
             mp3_path,
             mp4_path,
             narration,
+            scene_paths,
+            topic,
+            is_eerie,
         )
         print("[STEP 3] Sending video...", flush=True)
         with open(mp4_path, "rb") as vid:
@@ -565,7 +887,7 @@ async def _render_and_send_confirmed_story(
         except Exception:
             pass
     finally:
-        for p in (mp3_path, img_path, mp4_path):
+        for p in ([mp3_path, img_path, mp4_path] + scene_paths):
             if p.exists():
                 p.unlink(missing_ok=True)
         if job_dir.exists():
@@ -738,7 +1060,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-
