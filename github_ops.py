@@ -1,9 +1,7 @@
 import os
 import re
 import ast
-import io
 import json
-import uuid
 import time
 import base64
 import asyncio
@@ -12,8 +10,6 @@ from zoneinfo import ZoneInfo
 from urllib import request as urlrequest
 from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ContextTypes
 
 MM_TZ = ZoneInfo("Asia/Yangon")
 
@@ -27,15 +23,19 @@ GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip() or "main"
 ALLOWED_GITHUB_FILES = {
     "ICflow_bot.py",
     "github_ops.py",
+    "github_ops_part1.py",
+    "github_ops_part2.py",
     "requirements.txt",
+    "asset_storage.py",
+    "motion_director.py",
+    "expression_gen.py",
+    "video_engine.py",
 }
 
-_PENDING_PATCHES: dict[str, dict] = {}
-_PENDING_GETFILES: dict[str, str] = {}
 _PENDING_DEPLOY_FILE = "/tmp/icflow_pending_deploy.json"
 
 
-def _is_admin(user_id: int | None) -> bool:
+def is_admin(user_id: int | None) -> bool:
     return bool(ADMIN_USER_ID and user_id == ADMIN_USER_ID)
 
 
@@ -48,7 +48,7 @@ def _github_headers() -> dict[str, str]:
     }
 
 
-def _normalize_target_filename(raw_name: str) -> str:
+def normalize_target_filename(raw_name: str) -> str:
     cleaned = (raw_name or "").strip().strip("`").lstrip("/")
     if not cleaned:
         return "ICflow_bot.py"
@@ -59,7 +59,7 @@ def _normalize_target_filename(raw_name: str) -> str:
     return cleaned
 
 
-def _normalize_python_whitespace(code_text: str) -> str:
+def normalize_python_whitespace(code_text: str) -> str:
     cleaned = code_text.replace("\r\n", "\n").replace("\r", "\n")
     cleaned = re.sub(r"[\u00a0\u200b\u200c\u200d\ufeff]", " ", cleaned)
     lines = []
@@ -71,8 +71,8 @@ def _normalize_python_whitespace(code_text: str) -> str:
     return "\n".join(lines) + ("\n" if cleaned.endswith("\n") else "")
 
 
-def _validate_python_syntax(code_text: str) -> tuple[bool, str, str]:
-    normalized = _normalize_python_whitespace(code_text)
+def validate_python_syntax(code_text: str) -> tuple[bool, str, str]:
+    normalized = normalize_python_whitespace(code_text)
     try:
         ast.parse(normalized)
         return True, normalized, ""
@@ -80,7 +80,13 @@ def _validate_python_syntax(code_text: str) -> tuple[bool, str, str]:
         return False, normalized, f"Syntax error — line {se.lineno}: {se.msg}"
 
 
-def _http_json(method: str, url: str, payload: dict | None = None, params: dict | None = None, timeout: int = 15) -> tuple[int, dict | str]:
+def _http_json(
+    method: str,
+    url: str,
+    payload: dict | None = None,
+    params: dict | None = None,
+    timeout: int = 15,
+) -> tuple[int, dict | str]:
     full_url = f"{url}?{urlencode(params)}" if params else url
     data_bytes = json.dumps(payload).encode("utf-8") if payload is not None else None
     headers = _github_headers()
@@ -98,7 +104,7 @@ def _http_json(method: str, url: str, payload: dict | None = None, params: dict 
 
 
 def get_github_file(file_path: str, branch: str | None = None) -> dict:
-    clean_path = _normalize_target_filename(file_path)
+    clean_path = normalize_target_filename(file_path)
     if not GITHUB_TOKEN or not GITHUB_REPO:
         return {"ok": False, "error": "GITHUB_TOKEN သို့မဟုတ် GITHUB_REPO မသတ်မှတ်ရသေးပါ"}
     if clean_path not in ALLOWED_GITHUB_FILES:
@@ -111,13 +117,30 @@ def get_github_file(file_path: str, branch: str | None = None) -> dict:
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{clean_path}"
     try:
         status, data = _http_json("GET", url, params={"ref": ref}, timeout=12)
+        if status == 404:
+            return {"ok": True, "path": clean_path, "sha": None, "content": "", "is_new": True}
         if status != 200 or not isinstance(data, dict):
             return {"ok": False, "error": f"GitHub read failed ({status}): {str(data)[:180]}"}
         raw_b64 = (data.get("content") or "").replace("\n", "")
         content_str = base64.b64decode(raw_b64).decode("utf-8") if raw_b64 else ""
-        return {"ok": True, "path": clean_path, "sha": data.get("sha"), "content": content_str}
+        return {"ok": True, "path": clean_path, "sha": data.get("sha"), "content": content_str, "is_new": False}
     except (URLError, TimeoutError, Exception) as e:
         return {"ok": False, "error": f"GitHub read error: {type(e).__name__}: {str(e)[:150]}"}
+
+
+def save_pending_deploy_info(file_path: str, commit_sha: str) -> None:
+    try:
+        payload = {
+            "file_path": file_path,
+            "commit": commit_sha,
+            "pushed_ts": time.time(),
+            "pushed_at": datetime.now(MM_TZ).strftime("%Y-%m-%d %H:%M MMT"),
+            "fail_notified": False,
+        }
+        with open(_PENDING_DEPLOY_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+    except Exception as e:
+        print(f"Pending deploy save error: {e}", flush=True)
 
 
 def upsert_github_file(
@@ -126,23 +149,25 @@ def upsert_github_file(
     commit_message: str = "Update file via ICflow",
     branch: str | None = None,
 ) -> dict:
-    clean_path = _normalize_target_filename(file_path)
+    clean_path = normalize_target_filename(file_path)
     if not GITHUB_TOKEN or not GITHUB_REPO:
         return {"ok": False, "error": "GITHUB_TOKEN သို့မဟုတ် GITHUB_REPO မသတ်မှတ်ရသေးပါ"}
     if clean_path not in ALLOWED_GITHUB_FILES:
         return {"ok": False, "error": f"'{clean_path}' ကို ခွင့်ပြုထားသော ဖိုင်စာရင်းထဲ ထည့်မထားပါ"}
 
     if clean_path.endswith(".py"):
-        ok_syn, valid_code, syn_err = _validate_python_syntax(new_content)
+        ok_syn, valid_code, syn_err = validate_python_syntax(new_content)
         if not ok_syn:
             return {"ok": False, "error": f"Python {syn_err}"}
         new_content = valid_code
     else:
-        new_content = _normalize_python_whitespace(new_content)
+        new_content = normalize_python_whitespace(new_content)
 
     ref = branch or GITHUB_BRANCH
     existing = get_github_file(clean_path, branch=ref)
-    sha = existing.get("sha") if existing.get("ok") else None
+    if not existing.get("ok"):
+        return existing
+    sha = existing.get("sha")
 
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{clean_path}"
     encoded = base64.b64encode(new_content.encode("utf-8")).decode("ascii")
@@ -159,13 +184,26 @@ def upsert_github_file(
         if status not in (200, 201) or not isinstance(res_json, dict):
             return {"ok": False, "error": f"GitHub commit failed ({status}): {str(res_json)[:180]}"}
         commit_sha = ((res_json.get("commit") or {}).get("sha") or "")[:7]
-        _save_pending_deploy_info(clean_path, commit_sha)
+        save_pending_deploy_info(clean_path, commit_sha)
         return {"ok": True, "path": clean_path, "commit": commit_sha, "branch": ref}
     except (URLError, TimeoutError, Exception) as e:
         return {"ok": False, "error": f"GitHub commit error: {type(e).__name__}: {str(e)[:150]}"}
 
 
-def _parse_patch_hunks(raw_body: str) -> list[tuple[str, str]]:
+def parse_full_file_patch(raw_body: str) -> str | None:
+    if not raw_body:
+        return None
+    full_pattern = re.compile(
+        r"<<<<<<< (?:FULL_FILE|REPLACE_ALL)\s*\r?\n(?:.*?\r?\n=======\s*\r?\n)?(.*?)\r?\n>>>>>>> REPLACE",
+        re.DOTALL,
+    )
+    m = full_pattern.search(raw_body)
+    if m:
+        return m.group(1)
+    return None
+
+
+def parse_patch_hunks(raw_body: str) -> list[tuple[str, str]]:
     if not raw_body:
         return []
 
@@ -263,16 +301,16 @@ def _find_matching_block_in_text(source_text: str, old_block: str) -> tuple[str 
 
 
 def apply_hunks_to_source(source_text: str, hunks: list[tuple[str, str]]) -> tuple[bool, str, str]:
-    cur_text = _normalize_python_whitespace(source_text)
+    cur_text = normalize_python_whitespace(source_text)
     for idx, (old_b, new_b) in enumerate(hunks, start=1):
-        old_clean = _normalize_python_whitespace(old_b).strip("\n")
-        new_clean = _normalize_python_whitespace(new_b).strip("\n")
+        old_clean = normalize_python_whitespace(old_b).strip("\n")
+        new_clean = normalize_python_whitespace(new_b).strip("\n")
         matched_old, err = _find_matching_block_in_text(cur_text, old_clean)
         if not matched_old:
             return False, cur_text, f"Hunk #{idx}: {err}"
         aligned_new = _align_new_block_indent(matched_old, new_clean)
         cur_text = cur_text.replace(matched_old, aligned_new, 1)
-    return True, _normalize_python_whitespace(cur_text), ""
+    return True, normalize_python_whitespace(cur_text), ""
 
 
 def _read_pending_deploy_info() -> dict | None:
@@ -294,22 +332,7 @@ def _clear_pending_deploy_info() -> None:
         pass
 
 
-def _save_pending_deploy_info(file_path: str, commit_sha: str) -> None:
-    try:
-        payload = {
-            "file_path": file_path,
-            "commit": commit_sha,
-            "pushed_ts": time.time(),
-            "pushed_at": datetime.now(MM_TZ).strftime("%Y-%m-%d %H:%M MMT"),
-            "fail_notified": False,
-        }
-        with open(_PENDING_DEPLOY_FILE, "w", encoding="utf-8") as f:
-            json.dump(payload, f)
-    except Exception as e:
-        print(f"Pending deploy save error: {e}", flush=True)
-
-
-async def _deploy_watchdog_loop(application) -> None:
+async def deploy_watchdog_loop(application) -> None:
     while True:
         try:
             info = _read_pending_deploy_info()
@@ -365,45 +388,89 @@ async def notify_render_deploy_if_pending(application) -> None:
             print(f"Deploy notify attempt {attempt + 1} error: {e}", flush=True)
             if attempt == 0:
                 await asyncio.sleep(1.5)
+import io
+import uuid
+import time
+import asyncio
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ContextTypes
+
+from github_ops_part1 import (
+    ALLOWED_GITHUB_FILES,
+    GITHUB_BRANCH,
+    apply_hunks_to_source,
+    deploy_watchdog_loop,
+    get_github_file,
+    is_admin,
+    normalize_python_whitespace,
+    normalize_target_filename,
+    notify_render_deploy_if_pending,
+    parse_full_file_patch,
+    parse_patch_hunks,
+    upsert_github_file,
+    validate_python_syntax,
+)
+
+_PENDING_PATCHES: dict[str, dict] = {}
+_PENDING_GETFILES: dict[str, str] = {}
+
+# Backward-compatible alias for existing bot imports
+_deploy_watchdog_loop = deploy_watchdog_loop
 
 
 async def handle_patch_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not _is_admin(update.effective_user.id if update.effective_user else None):
+    if not update.message or not is_admin(update.effective_user.id if update.effective_user else None):
         return
 
-    raw_msg = _normalize_python_whitespace(update.message.text or "")
+    raw_msg = normalize_python_whitespace(update.message.text or "")
     body = raw_msg.split(None, 1)[1] if len(raw_msg.split(None, 1)) > 1 else ""
     if not body.strip():
         await update.message.reply_text(
             "Patch အသုံးပြုပုံ:\n"
-            "/patch ICflow_bot.py | commit message\n"
-            "<<<<<<< SEARCH\nမူရင်း code\n=======\nအသစ်ပြင်မယ့် code\n>>>>>>> REPLACE"
+            "1) Partial hunk:\n"
+            "/patch video_engine.py | update bg crop\n"
+            "<<<<<<< SEARCH\nမူရင်း code\n=======\nအသစ်ပြင်မယ့် code\n>>>>>>> REPLACE\n\n"
+            "2) Full file replace:\n"
+            "/patch asset_storage.py | full file\n"
+            "<<<<<<< FULL_FILE\n"
+            "=======\n"
+            "ဖိုင်တစ်ခုလုံး code\n"
+            ">>>>>>> REPLACE"
         )
         return
 
     first_line = body.splitlines()[0].strip()
     header_parts = [x.strip() for x in first_line.split("|", 1)]
-    target_file = _normalize_target_filename(header_parts[0])
+    target_file = normalize_target_filename(header_parts[0])
     commit_msg = header_parts[1] if len(header_parts) > 1 and header_parts[1] else f"Patch {target_file}"
     patch_body = body.split("\n", 1)[1] if "\n" in body else ""
-
-    hunks = _parse_patch_hunks(patch_body)
-    if not hunks:
-        await update.message.reply_text("❌ SEARCH / REPLACE (သို့မဟုတ် OLD / NEW) block ကို မှန်ကန်စွာ ထည့်ပေးပါ")
-        return
 
     cur_file = await asyncio.to_thread(get_github_file, target_file, GITHUB_BRANCH)
     if not cur_file.get("ok"):
         await update.message.reply_text(f"❌ {cur_file.get('error')}")
         return
 
-    ok_apply, preview_full, apply_err = apply_hunks_to_source(cur_file.get("content") or "", hunks)
-    if not ok_apply:
-        await update.message.reply_text(f"❌ {apply_err}")
-        return
+    full_code = parse_full_file_patch(patch_body)
+    if full_code is not None:
+        preview_full = normalize_python_whitespace(full_code)
+        hunk_label = "Full File"
+        old_chars = len(cur_file.get("content") or "")
+        new_chars = len(preview_full)
+    else:
+        hunks = parse_patch_hunks(patch_body)
+        if not hunks:
+            await update.message.reply_text("❌ FULL_FILE သို့မဟုတ် SEARCH / REPLACE block ကို မှန်ကန်စွာ ထည့်ပေးပါ")
+            return
+        ok_apply, preview_full, apply_err = apply_hunks_to_source(cur_file.get("content") or "", hunks)
+        if not ok_apply:
+            await update.message.reply_text(f"❌ {apply_err}")
+            return
+        hunk_label = f"{len(hunks)} ခု"
+        old_chars = sum(len(o) for o, _ in hunks)
+        new_chars = sum(len(n) for _, n in hunks)
 
     if target_file.endswith(".py"):
-        ok_syn, valid_full, syn_err = _validate_python_syntax(preview_full)
+        ok_syn, valid_full, syn_err = validate_python_syntax(preview_full)
         if not ok_syn:
             await update.message.reply_text(f"❌ Python {syn_err}")
             return
@@ -418,13 +485,11 @@ async def handle_patch_command(update: Update, context: ContextTypes.DEFAULT_TYP
         "created_ts": time.time(),
     }
 
-    old_chars = sum(len(o) for o, _ in hunks)
-    new_chars = sum(len(n) for _, n in hunks)
     preview_msg = (
         f"⚠️ GitHub Patch အတည်ပြုချက် လိုအပ်ပါတယ်\n"
         f"• File: `{target_file}` (`{GITHUB_BRANCH}`)\n"
         f"• Commit: `{commit_msg}`\n"
-        f"• Hunks: {len(hunks)} ခု | OLD: {old_chars} chars → NEW: {new_chars} chars"
+        f"• Mode: {hunk_label} | OLD: {old_chars} chars → NEW: {new_chars} chars"
     )
     kb = InlineKeyboardMarkup([
         [
@@ -439,7 +504,7 @@ async def handle_patch_callback(update: Update, context: ContextTypes.DEFAULT_TY
     query = update.callback_query
     if not query or not query.from_user:
         return
-    if not _is_admin(query.from_user.id):
+    if not is_admin(query.from_user.id):
         await query.answer("Unauthorized.", show_alert=True)
         return
 
@@ -485,13 +550,13 @@ async def handle_patch_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def getfile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.message or not _is_admin(update.effective_user.id if update.effective_user else None):
+    if not update.message or not is_admin(update.effective_user.id if update.effective_user else None):
         return
 
     raw_msg = update.message.text or ""
     arg = raw_msg.split(None, 1)[1].strip() if len(raw_msg.split(None, 1)) > 1 else ""
     if arg:
-        target_file = _normalize_target_filename(arg)
+        target_file = normalize_target_filename(arg)
         res = await asyncio.to_thread(get_github_file, target_file, GITHUB_BRANCH)
         if not res.get("ok"):
             await update.message.reply_text(f"❌ {res.get('error')}")
@@ -515,7 +580,7 @@ async def handle_getfile_callback(update: Update, context: ContextTypes.DEFAULT_
     query = update.callback_query
     if not query or not query.from_user:
         return
-    if not _is_admin(query.from_user.id):
+    if not is_admin(query.from_user.id):
         await query.answer("Unauthorized.", show_alert=True)
         return
 
@@ -539,7 +604,7 @@ async def handle_py_file_upload(update: Update, context: ContextTypes.DEFAULT_TY
     msg = update.message
     if not msg or not msg.document:
         return False
-    if not _is_admin(update.effective_user.id if update.effective_user else None):
+    if not is_admin(update.effective_user.id if update.effective_user else None):
         return False
 
     file_name = (msg.document.file_name or "").strip()
@@ -571,3 +636,4 @@ async def handle_py_file_upload(update: Update, context: ContextTypes.DEFAULT_TY
     else:
         await msg.reply_text(f"❌ GitHub တင်ရာမှာ မအောင်မြင်ပါ:\n{res.get('error')}")
     return True
+
